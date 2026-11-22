@@ -1,0 +1,4 @@
+module XFTE3600Core {
+    header "xf_core.h"
+    export *
+}

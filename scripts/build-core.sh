@@ -59,17 +59,36 @@ COMMON_CFLAGS=(
 
 if [[ "$UNAME_S" == "Darwin" ]]; then
     LIB_OUT="$OUT_DIR/libfte3600core.dylib"
-    "$CC_BIN" -arch x86_64 -mmacosx-version-min=14.0 -dynamiclib \
-        -install_name "@rpath/libfte3600core.dylib" \
-        "${COMMON_CFLAGS[@]}" "${CORE_SRCS[@]}" \
-        -framework IOKit -framework CoreFoundation -lm \
-        -o "$LIB_OUT"
 else
     LIB_OUT="$OUT_DIR/libfte3600core.so"
-    "$CC_BIN" -shared "${COMMON_CFLAGS[@]}" "${CORE_SRCS[@]}" -lm -o "$LIB_OUT"
 fi
 
-echo "==> Built $LIB_OUT"
+NEED_BUILD=0
+if [[ ! -f "$LIB_OUT" || "${1:-}" == "--force" ]]; then
+    NEED_BUILD=1
+else
+    for src in "${CORE_SRCS[@]}" "$VDIR/xf_core.h" "$VDIR/glib_shim.h" "$VDIR/FocalTechSPIProtocol.h"; do
+        if [[ "$src" -nt "$LIB_OUT" ]]; then
+            NEED_BUILD=1
+            break
+        fi
+    done
+fi
+
+if [[ "$NEED_BUILD" -eq 1 ]]; then
+    if [[ "$UNAME_S" == "Darwin" ]]; then
+        "$CC_BIN" -arch x86_64 -mmacosx-version-min=14.0 -dynamiclib \
+            -install_name "@rpath/libfte3600core.dylib" \
+            "${COMMON_CFLAGS[@]}" "${CORE_SRCS[@]}" \
+            -framework IOKit -framework CoreFoundation -lm \
+            -o "$LIB_OUT"
+    else
+        "$CC_BIN" -shared "${COMMON_CFLAGS[@]}" "${CORE_SRCS[@]}" -lm -o "$LIB_OUT"
+    fi
+    echo "==> Built $LIB_OUT"
+else
+    echo "==> Up-to-date: $LIB_OUT"
+fi
 
 if [[ -f Sources/CLI/xfingerctl.c ]]; then
     if [[ "$UNAME_S" == "Darwin" ]]; then
