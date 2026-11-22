@@ -85,6 +85,15 @@ struct mock_bus {
     size_t frame_pos;
     unsigned frames;
     unsigned app_probe_step;
+    unsigned linux_policy_reads;
+    unsigned linux_policy_writes;
+    uint16_t fw_status;
+    uint16_t fw_down_status;
+    uint16_t fw_up_status;
+    uint16_t fw_warm_value;
+    unsigned fw_arm_mode;
+    unsigned fw_bank_pending;
+    unsigned fw_adc_since_frame;
     int finger_present;
     int finger_resting_on_arm;
     int hold_finger;
@@ -131,12 +140,38 @@ static uint32_t mock_spi(void *ctx, uint8_t *tx, size_t n) {
         }
     }
 
+    if (b->fixture->model == FTE3600_MODEL_FW9369 && b->next < b->fixture->count) {
+        const struct event *next = &b->fixture->events[b->next];
+        if (next->kind == 0 && next->length == 8 && next->tx[0] == 5 &&
+            next->tx[2] == 0x9a && next->tx[3] == 0x84 && next->tx[7] == 0x2f &&
+            n >= 8 && tx[2] == 0x9a && tx[3] == 0x83) {
+            if (n == 12 && tx[0] == 4) {
+                ++b->linux_policy_reads;
+                tx[6] = (uint8_t)(b->words[0x1a83] >> 8);
+                tx[7] = (uint8_t)b->words[0x1a83];
+            } else {
+                ++b->linux_policy_writes;
+                record_write(b, tx, n);
+            }
+            return 0;
+        }
+    }
+
     while (b->next < b->fixture->count && b->fixture->events[b->next].kind != 0) {
         ++b->next;
     }
     if (b->next < b->fixture->count) {
         const struct event *e = &b->fixture->events[b->next++];
         assert(n == e->length && memcmp(tx, e->tx, n) == 0);
+        if (b->fixture->model == FTE3600_MODEL_FW9369) {
+            uint16_t at0 = (n >= 4) ? (uint16_t)(((tx[2] & 0x7fu) << 8) | tx[3]) : 0;
+            if (n == 22 && tx[0] == 5 && (at0 == 0xb0 || at0 == 0xe0)) {
+                b->fw_bank_pending = 1;
+            } else if (n == 3 && tx[0] == 0xc2 && b->fw_bank_pending) {
+                b->fw_bank_pending = 0;
+                b->fw_arm_mode = ((b->words[0x1881] & 0x81) == 0x81) ? 1u : 2u;
+            }
+        }
         record_write(b, tx, n);
         if (e->size) {
             memcpy(tx + e->offset, e->response, e->size);
@@ -144,6 +179,72 @@ static uint32_t mock_spi(void *ctx, uint8_t *tx, size_t n) {
         return e->status;
     }
 
+    if (b->fixture->model == FTE3600_MODEL_FW9369) {
+        uint16_t at = (n >= 4) ? (uint16_t)(((tx[2] & 0x7fu) << 8) | tx[3]) : 0;
+        if (n == 5 && tx[0] == 8) {
+            tx[4] = (tx[2] == 0x80) ? b->mode : b->bytes[tx[2]];
+            return 0;
+        }
+        if (n == 4 && tx[0] == 9) {
+            b->bytes[tx[2]] = tx[3];
+            return 0;
+        }
+        if (tx[0] == 4 && n >= 10) {
+            if (at == 0xb8 || at == 0xe8) {
+                uint16_t val = (uint16_t)(b->words[0xb0] + 33);
+                ++b->fw_adc_since_frame;
+                for (size_t i = 6; i + 1 < n; i += 2) {
+                    tx[i] = (uint8_t)(val >> 8);
+                    tx[i + 1] = (uint8_t)val;
+                }
+                return 0;
+            }
+            uint16_t v = (at == 0x1a82) ? b->fw_status : (at == 0x1a8b) ? b->fixture->raw : b->words[at];
+            memset(tx + 6, 0, n - 6);
+            tx[6] = (uint8_t)(v >> 8);
+            tx[7] = (uint8_t)(v & 0xffu);
+            return 0;
+        }
+        if (n == 10246 && tx[0] == 6) {
+            int maint = (b->fw_arm_mode == 2u || b->fw_adc_since_frame >= 3u);
+            for (size_t i = 0; i < 5120; ++i) {
+                uint16_t v = maint ? b->fw_warm_value : (uint16_t)(1850 + (i * 17) % 170);
+                tx[6 + 2 * i] = (uint8_t)(v >> 8);
+                tx[7 + 2 * i] = (uint8_t)(v & 0xffu);
+            }
+            b->fw_adc_since_frame = 0;
+            ++b->frames;
+            return 0;
+        }
+        record_write(b, tx, n);
+        if (tx[0] == 5 && n >= 8) {
+            uint16_t val = (uint16_t)(((uint16_t)tx[6] << 8) | tx[7]);
+            if (at == 0x1a84) b->fw_status &= (uint16_t)~val;
+            if (at == 0x1885) b->fw_status |= 8u;
+            if (n == 22 && (at == 0xb0 || at == 0xe0)) b->fw_bank_pending = 1u;
+        }
+        if (n == 3 && tx[0] == 0xc4) b->fw_status |= 0x20u;
+        if (n == 3 && tx[0] == 0xc2 && b->fw_bank_pending) {
+            b->fw_bank_pending = 0;
+            b->fw_arm_mode = ((b->words[0x1881] & 0x81) == 0x81) ? 1u : 2u;
+            if (b->fw_arm_mode == 1u) {
+                b->fw_status |= b->fw_down_status;
+            } else {
+                b->fw_status |= b->fw_up_status;
+            }
+        }
+        return 0;
+    }
+
+    if (n == 10246 && tx[0] == 6) {
+        for (size_t i = 0; i < 5120; ++i) {
+            uint16_t v = (uint16_t)(1850 + (i * 17) % 170);
+            tx[6 + 2 * i] = (uint8_t)(v >> 8);
+            tx[7 + 2 * i] = (uint8_t)(v & 0xffu);
+        }
+        ++b->frames;
+        return 0;
+    }
     if (tx[0] == 6 && n >= 8 && tx[1] == 0xf9) {
         size_t count = (n - 8) / 2;
         for (size_t i = 0; i < count; ++i) {
@@ -346,9 +447,56 @@ static void test_s0ix_resting_finger_and_session_lost(void) {
     free(bus);
 }
 
+static void test_fw9369_release_timeout_does_not_poison_session(void) {
+    struct mock_bus *bus = (struct mock_bus *)calloc(1, sizeof(*bus));
+    assert(bus != NULL);
+    bus->fixture = &fixtures[0]; /* word-cold-9362 (FW9369 64x80) */
+    bus->mode = 0x50;
+    bus->fw_warm_value = 2100;
+    bus->fw_down_status = 2u;
+    bus->fw_up_status = 0u;
+
+    const xf_transport_t transport = {
+        .spi = mock_spi,
+        .reset = mock_reset,
+        .wait_irq = mock_wait_irq,
+        .wait_ms = mock_wait_ms,
+        .wait_us = mock_wait_us,
+        .clock_ms = mock_clock_ms,
+        .is_cancelled = mock_is_cancelled,
+    };
+
+    xf_session_t *session = NULL;
+    assert(xf_core_open_custom(&transport, bus, NULL, &session) == XF_OK);
+
+    /* 1. Capture first frame with touch DOWN latched -> leaves fw_maintenance_pending = 1 */
+    bus->fw_status = 2u;
+    uint8_t pixels[64 * 80];
+    size_t out_len = 0;
+    assert(xf_core_wait_and_capture(session, 1000, pixels, sizeof(pixels), &out_len) == XF_OK);
+    assert(out_len == sizeof(pixels));
+
+    /* 2. Finger remains held (UP status == 0): next wait_and_capture with short
+     *    timeout times out in wait_fw_or_raw_release -> must return XF_ERR_TIMEOUT WITHOUT
+     *    poisoning session->needs_reopen! */
+    int rc = xf_core_wait_and_capture(session, 40, pixels, sizeof(pixels), &out_len);
+    assert(rc == XF_ERR_TIMEOUT);
+
+    /* 3. Finger lifts (UP status == 4), then touches again -> must succeed (XF_OK), NOT fail with XF_ERR_IO! */
+    bus->fw_up_status = 4u;
+    bus->fw_status = 4u;
+    assert(xf_core_wait_finger_up(session, 500) == XF_OK);
+    rc = xf_core_wait_and_capture(session, 1000, pixels, sizeof(pixels), &out_len);
+    assert(rc == XF_OK);
+
+    xf_core_close(session);
+    free(bus);
+}
+
 int main(void) {
     test_brisk_enroll_and_identify();
     test_s0ix_resting_finger_and_session_lost();
+    test_fw9369_release_timeout_does_not_poison_session();
     printf("All xf_core tests passed\n");
     return 0;
 }

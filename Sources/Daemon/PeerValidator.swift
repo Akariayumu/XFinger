@@ -71,13 +71,20 @@ public final class SystemPeerValidator: PeerValidating {
             return nil
         }
         let execPath = String(cString: pathBuf)
-        let authorized = verifyAuthorizedBinary(uid: cred.cr_uid, execPath: execPath)
+        let authorized = verifyAuthorizedBinary(uid: cred.cr_uid, pid: peerPid, execPath: execPath)
         return PeerInfo(uid: cred.cr_uid, pid: peerPid, executablePath: execPath, isAuthorizedClient: authorized)
     }
 
-    private func verifyAuthorizedBinary(uid: uid_t, execPath: String) -> Bool {
+    public static func codeSigningRequirementString(certCN: String) -> String {
+        let escaped = certCN
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return "certificate leaf[subject.CN] = \"\(escaped)\""
+    }
+
+    private func verifyAuthorizedBinary(uid: uid_t, pid: pid_t, execPath: String) -> Bool {
         if execPath == expectedAppPath {
-            return verifyCodeSignature(atPath: "/Applications/XFinger.app")
+            return verifyLiveProcessSignature(pid: pid)
         }
         if uid == 0 && (execPath == "/usr/local/libexec/xfinger/xfingerctl" ||
                         execPath == "/Library/Application Support/XFinger/xfingerd") {
@@ -86,21 +93,20 @@ public final class SystemPeerValidator: PeerValidating {
         return false
     }
 
-    private func verifyCodeSignature(atPath bundlePath: String) -> Bool {
-        let url = URL(fileURLWithPath: bundlePath)
-        var staticCode: SecStaticCode?
-        guard SecStaticCodeCreateWithPath(url as CFURL, [], &staticCode) == errSecSuccess,
-              let code = staticCode else {
+    private func verifyLiveProcessSignature(pid: pid_t) -> Bool {
+        let attrs: [CFString: Any] = [kSecGuestAttributePid: NSNumber(value: pid)]
+        var guestCode: SecCode?
+        guard SecCodeCopyGuestWithAttributes(nil, attrs as CFDictionary, [], &guestCode) == errSecSuccess,
+              let liveCode = guestCode else {
             return false
         }
-        let reqString = "anchor trusted or certificate leaf[subject.CN] = \"\(certCN)\""
+        let reqString = Self.codeSigningRequirementString(certCN: certCN)
         var requirement: SecRequirement?
         guard SecRequirementCreateWithString(reqString as CFString, [], &requirement) == errSecSuccess,
               let req = requirement else {
             return false
         }
-        let status = SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSCheckAllArchitectures), req)
-        return status == errSecSuccess
+        return SecCodeCheckValidity(liveCode, [], req) == errSecSuccess
     }
 
     public func currentConsoleState() -> ConsoleSessionState {

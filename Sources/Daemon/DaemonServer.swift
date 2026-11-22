@@ -48,12 +48,35 @@ public enum SensorEnrollStepResult: Equatable {
     case failed(String)
 }
 
+public final class SensorCancelToken {
+    public let rawPointer: UnsafeMutablePointer<Int32>
+
+    public init() {
+        rawPointer = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
+        rawPointer.initialize(to: 0)
+    }
+
+    deinit {
+        rawPointer.deinitialize(count: 1)
+        rawPointer.deallocate()
+    }
+
+    public func cancel() {
+        xf_cancel_flag_set(rawPointer)
+    }
+
+    public var isCancelled: Bool {
+        return xf_cancel_flag_get(rawPointer) != 0
+    }
+}
+
 public protocol SensorEnrollHandle: AnyObject {
     func addSample(pixels: Data) -> SensorEnrollStepResult
     func finish() -> Result<Data, SensorBackendError>
 }
 
 public protocol SensorOperating: AnyObject {
+    func setCancelToken(_ token: SensorCancelToken)
     func openSession() -> Result<SensorChipSummary, SensorBackendError>
     func waitAndCapture(timeoutMs: UInt32) -> SensorCaptureResult
     func waitFingerUp(timeoutMs: UInt32) -> Bool
@@ -129,20 +152,29 @@ public final class LibFte3600SensorBackend: SensorOperating {
     private let firmwareDir: String
     private var session: OpaquePointer?
     private var cachedChip: SensorChipSummary?
-    public var cancelFlag: Int32 = 0
+    private var activeToken = SensorCancelToken()
 
     public init(firmwareDir: String = XFingerConstants.firmwareDir) {
         self.firmwareDir = firmwareDir
     }
 
+    deinit {
+        closeSession()
+    }
+
+    public func setCancelToken(_ token: SensorCancelToken) {
+        activeToken = token
+    }
+
     public func openSession() -> Result<SensorChipSummary, SensorBackendError> {
         closeSession()
-        cancelFlag = 0
+        let token = activeToken
+        if token.isCancelled {
+            return .failure(.hardwareUnavailable)
+        }
         var out: OpaquePointer?
         let rc = firmwareDir.withCString { cFwDir in
-            withUnsafeMutablePointer(to: &cancelFlag) { cancelPtr in
-                xf_core_open_iokit(cFwDir, cancelPtr, &out)
-            }
+            xf_core_open_iokit(cFwDir, token.rawPointer, &out)
         }
         guard rc == XF_OK.rawValue, let valid = out else {
             if rc == XF_ERR_FIRMWARE.rawValue {
@@ -320,7 +352,40 @@ public final class DaemonEngine {
         return .success((consoleUid, username, console.isScreenLocked))
     }
 
-    public func handleSimpleRequest(_ req: XFRequest, peer: PeerInfo) -> XFEvent {
+    public func checkAuthorizedConsolePeer(_ peer: PeerInfo) -> XFEvent? {
+        switch authorizeConsolePeer(peer) {
+        case .success:
+            return nil
+        case .failure(let errEvt):
+            return errEvt
+        }
+    }
+
+    private func cachedChipSummary() -> SensorChipSummary? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return lastKnownChip
+    }
+
+    private func setCachedChipSummary(_ chip: SensorChipSummary) {
+        stateLock.lock()
+        lastKnownChip = chip
+        stateLock.unlock()
+    }
+
+    public var hasCachedChip: Bool {
+        return cachedChipSummary() != nil
+    }
+
+    public func probeSensorChipIfNeeded() {
+        guard cachedChipSummary() == nil else { return }
+        if case .success(let chip) = sensor.openSession() {
+            setCachedChipSummary(chip)
+            sensor.closeSession()
+        }
+    }
+
+    public func handleSimpleRequest(_ req: XFRequest, peer: PeerInfo, probeSensorIfIdle: Bool = true) -> XFEvent {
         let auth = authorizeConsolePeer(peer)
         guard case .success(let ctx) = auth else {
             if case .failure(let errEvt) = auth { return errEvt }
@@ -331,17 +396,15 @@ public final class DaemonEngine {
         case "status":
             let fingers = (try? templateStore.listFingers(uid: ctx.uid)) ?? []
             let hasPw = secretStore.hasStoredPassword(username: ctx.username)
-            if lastKnownChip == nil {
-                if case .success(let chip) = sensor.openSession() {
-                    lastKnownChip = chip
-                    sensor.closeSession()
-                }
+            if probeSensorIfIdle {
+                probeSensorChipIfNeeded()
             }
+            let chip = cachedChipSummary()
             return XFEvent(
                 kind: "status",
                 fingers: fingers,
-                sensorPresent: lastKnownChip != nil,
-                chipName: lastKnownChip?.displayName,
+                sensorPresent: chip != nil,
+                chipName: chip?.displayName,
                 passwordConfigured: hasPw,
                 backedOff: isBackedOff(for: ctx.uid)
             )
@@ -445,7 +508,7 @@ public final class DaemonEngine {
             _ = emit(XFEvent(kind: "error", code: "sensor_unavailable", message: "Fingerprint sensor unavailable"))
             return emitted
         }
-        lastKnownChip = chip
+        setCachedChipSummary(chip)
         defer {
             sensor.closeSession()
         }
@@ -565,7 +628,7 @@ public final class DaemonEngine {
             _ = onEvent(XFEvent(kind: "error", code: "sensor_unavailable", message: "Fingerprint sensor unavailable"))
             return
         }
-        lastKnownChip = chip
+        setCachedChipSummary(chip)
         defer { sensor.closeSession() }
 
         guard let handle = sensor.beginEnrollment(chip: chip) else {
@@ -652,7 +715,7 @@ public final class DaemonEngine {
             _ = onEvent(XFEvent(kind: "error", code: "sensor_unavailable", message: "Fingerprint sensor unavailable"))
             return
         }
-        lastKnownChip = chip
+        setCachedChipSummary(chip)
         defer { sensor.closeSession() }
 
         let datas = loaded.map { $0.data }
@@ -698,42 +761,64 @@ public final class DaemonSocketServer {
     private let socketPath: String
     private let engine: DaemonEngine
     private let peerValidator: PeerValidating
-    private let sensorBackend: LibFte3600SensorBackend
+    private let sensor: SensorOperating
     private let sensorQueue = DispatchQueue(label: "io.xstation.xfingerd.sensor")
     private let clientQueue = DispatchQueue(label: "io.xstation.xfingerd.clients", attributes: .concurrent)
+    private let watchQueue = DispatchQueue(label: "io.xstation.xfingerd.watch", attributes: .concurrent)
+    private let acceptQueue = DispatchQueue(label: "io.xstation.xfingerd.accept")
+    private let sessionLock = NSLock()
+    private var activeSessionToken: SensorCancelToken?
     private var listenFd: Int32 = -1
+    private var stopping = false
 
-    public init(
+    public convenience init(
         socketPath: String = XFingerConstants.socketPath,
         templateStore: TemplateStore = TemplateStore(),
         secretStore: SecretStore = SecretStore(),
         peerValidator: PeerValidating = SystemPeerValidator(),
         sensorBackend: LibFte3600SensorBackend = LibFte3600SensorBackend()
     ) {
+        self.init(
+            socketPath: socketPath,
+            templateStore: templateStore,
+            secretStore: secretStore,
+            peerValidator: peerValidator,
+            customSensor: sensorBackend
+        )
+    }
+
+    public init(
+        socketPath: String = XFingerConstants.socketPath,
+        templateStore: TemplateStore = TemplateStore(),
+        secretStore: SecretStore = SecretStore(),
+        peerValidator: PeerValidating = SystemPeerValidator(),
+        customSensor: SensorOperating
+    ) {
         self.socketPath = socketPath
         self.peerValidator = peerValidator
-        self.sensorBackend = sensorBackend
+        self.sensor = customSensor
         self.engine = DaemonEngine(
             templateStore: templateStore,
             secretStore: secretStore,
             peerValidator: peerValidator,
-            sensor: sensorBackend
+            sensor: customSensor
         )
     }
 
-    public func runForever() -> Never {
+    private func bindAndListen() throws {
         unlink(socketPath)
         listenFd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard listenFd >= 0 else {
-            FileHandle.standardError.write("xfingerd: socket() failed\n".data(using: .utf8)!)
-            exit(1)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let pathBytes = Array(socketPath.utf8CString)
         guard pathBytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else {
-            exit(1)
+            close(listenFd)
+            listenFd = -1
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENAMETOOLONG))
         }
         withUnsafeMutablePointer(to: &addr.sun_path) { sunPtr in
             let raw = UnsafeMutableRawPointer(sunPtr).assumingMemoryBound(to: CChar.self)
@@ -748,27 +833,82 @@ public final class DaemonSocketServer {
             }
         }
         guard bindRc == 0 else {
-            FileHandle.standardError.write("xfingerd: bind(\(socketPath)) failed\n".data(using: .utf8)!)
-            exit(1)
+            let err = errno
+            close(listenFd)
+            listenFd = -1
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
         }
         _ = chmod(socketPath, 0o666)
         guard listen(listenFd, 8) == 0 else {
-            exit(1)
+            let err = errno
+            close(listenFd)
+            listenFd = -1
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
         }
-
         signal(SIGPIPE, SIG_IGN)
+    }
 
+    private func acceptLoop() {
         while true {
-            let clientFd = accept(listenFd, nil, nil)
+            sessionLock.lock()
+            let fd = listenFd
+            let isStopping = stopping
+            sessionLock.unlock()
+            if isStopping || fd < 0 {
+                break
+            }
+            let clientFd = accept(fd, nil, nil)
             if clientFd < 0 {
                 if errno == EINTR { continue }
+                sessionLock.lock()
+                let stopNow = stopping
+                sessionLock.unlock()
+                if stopNow { break }
                 usleep(50_000)
                 continue
             }
+            var one: Int32 = 1
+            _ = setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
             clientQueue.async { [weak self] in
                 self?.handleClient(fd: clientFd)
             }
         }
+    }
+
+    public func startListening() throws {
+        sessionLock.lock()
+        stopping = false
+        sessionLock.unlock()
+        try bindAndListen()
+        acceptQueue.async { [weak self] in
+            self?.acceptLoop()
+        }
+    }
+
+    public func stopListening() {
+        sessionLock.lock()
+        stopping = true
+        let tok = activeSessionToken
+        let fd = listenFd
+        listenFd = -1
+        sessionLock.unlock()
+        tok?.cancel()
+        if fd >= 0 {
+            Darwin.shutdown(fd, SHUT_RDWR)
+            Darwin.close(fd)
+        }
+        unlink(socketPath)
+    }
+
+    public func runForever() -> Never {
+        do {
+            try bindAndListen()
+        } catch {
+            FileHandle.standardError.write("xfingerd: bind/listen(\(socketPath)) failed: \(error)\n".data(using: .utf8)!)
+            exit(1)
+        }
+        acceptLoop()
+        exit(0)
     }
 
     private func sendEvent(_ evt: XFEvent, to fd: Int32) -> Bool {
@@ -827,32 +967,57 @@ public final class DaemonSocketServer {
         }
 
         if req.op == "cancel" {
-            sensorBackend.cancelFlag = 1
+            if let errEvt = engine.checkAuthorizedConsolePeer(peer) {
+                _ = sendEvent(errEvt, to: fd)
+                return
+            }
+            sessionLock.lock()
+            let tok = activeSessionToken
+            sessionLock.unlock()
+            tok?.cancel()
             _ = sendEvent(XFEvent(kind: "ok"), to: fd)
             return
         }
 
         if req.op == "unlock_arm" || req.op == "enroll_start" || req.op == "verify_test" {
-            // Cancel any previous in-flight sensor wait so the new session takes over cleanly
-            sensorBackend.cancelFlag = 1
+            if let errEvt = engine.checkAuthorizedConsolePeer(peer) {
+                _ = sendEvent(errEvt, to: fd)
+                return
+            }
 
-            var clientDisconnected = false
-            // Watch for client EOF/cancel while sensorQueue runs
-            let watchSource = DispatchSource.makeReadSource(fileDescriptor: fd, queue: clientQueue)
-            watchSource.setEventHandler { [weak self] in
+            let sessionToken = SensorCancelToken()
+            sessionLock.lock()
+            let previousToken = activeSessionToken
+            activeSessionToken = sessionToken
+            sessionLock.unlock()
+            previousToken?.cancel()
+
+            let watchDone = DispatchSemaphore(value: 0)
+            let watchSource = DispatchSource.makeReadSource(fileDescriptor: fd, queue: watchQueue)
+            watchSource.setEventHandler {
                 var buf = [UInt8](repeating: 0, count: 64)
                 let n = Darwin.recv(fd, &buf, buf.count, MSG_DONTWAIT)
                 if n == 0 || (n > 0 && String(bytes: buf.prefix(n), encoding: .utf8)?.contains("cancel") == true) {
-                    clientDisconnected = true
-                    self?.sensorBackend.cancelFlag = 1
+                    sessionToken.cancel()
                 }
             }
+            watchSource.setCancelHandler {
+                watchDone.signal()
+            }
             watchSource.resume()
-            defer { watchSource.cancel() }
+            defer {
+                sessionLock.lock()
+                if activeSessionToken === sessionToken {
+                    activeSessionToken = nil
+                }
+                sessionLock.unlock()
+                watchSource.cancel()
+                watchDone.wait()
+            }
 
             sensorQueue.sync {
-                self.sensorBackend.cancelFlag = 0
-                let checkCancel = { clientDisconnected || self.sensorBackend.cancelFlag != 0 }
+                self.sensor.setCancelToken(sessionToken)
+                let checkCancel = { sessionToken.isCancelled }
                 switch req.op {
                 case "unlock_arm":
                     _ = self.engine.runUnlockArmSession(peer: peer, isCancelled: checkCancel) { evt in
@@ -873,9 +1038,17 @@ public final class DaemonSocketServer {
             return
         }
 
-        sensorQueue.sync {
-            let reply = self.engine.handleSimpleRequest(req, peer: peer)
-            _ = self.sendEvent(reply, to: fd)
+        if req.op == "status" && !engine.hasCachedChip {
+            sessionLock.lock()
+            let busy = (activeSessionToken != nil)
+            sessionLock.unlock()
+            if !busy {
+                sensorQueue.sync {
+                    self.engine.probeSensorChipIfNeeded()
+                }
+            }
         }
+        let reply = engine.handleSimpleRequest(req, peer: peer, probeSensorIfIdle: false)
+        _ = sendEvent(reply, to: fd)
     }
 }

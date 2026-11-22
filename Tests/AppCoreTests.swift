@@ -172,12 +172,95 @@ struct AppCoreTests {
         check(coord.state == .armed, "expected .armed after S0ix wake")
     }
 
+    static func testS0ixWakeTransientSensorUnavailableRetriesBounded() {
+        let env = MockCoordinatorEnvironment()
+        env.screenLocked = true
+        let coord = UnlockCoordinator(env: env, settings: makeSettings())
+        coord.handleScreenLocked()
+        env.trace.removeAll()
+        env.scheduledAfter.removeAll()
+
+        // Simulate S0ix wake arriving slightly before FocalTechSPI D0 completes -> sensor_unavailable
+        coord.handleDaemonStreamError(code: "sensor_unavailable")
+        check(env.scheduledAfter.count == 1, "expected bounded retry scheduled on sensor_unavailable")
+        let retry1 = env.scheduledAfter.removeFirst().block
+        retry1()
+        check(env.trace == ["arm"], "retry must re-arm daemon while still locked")
+    }
+
+    static func testRapidUnlockRelockIgnoresStale1500msTimer() {
+        let env = MockCoordinatorEnvironment()
+        env.screenLocked = true
+        let coord = UnlockCoordinator(env: env, settings: makeSettings())
+        coord.handleScreenLocked()
+        coord.handleDaemonUnlockSecret("Pass#1")
+        check(env.scheduledAfter.count == 1, "expected 1.5s post-type check scheduled")
+        let staleTimer = env.scheduledAfter.removeFirst().block
+
+        // User unlocks and immediately re-locks within 1.5s
+        env.screenLocked = false
+        coord.handleScreenUnlocked()
+        env.screenLocked = true
+        coord.handleScreenLocked()
+        let armsAfterRelock = env.armRequests
+
+        // Stale timer from the previous lock cycle fires -> must be ignored!
+        staleTimer()
+        check(env.armRequests == armsAfterRelock, "stale timer from prior lock epoch must not trigger extra arm")
+        check(coord.state == .armed, "state must remain .armed")
+    }
+
+    static func testDaemonClientStreamCancelDoesNotDoubleCloseFd() {
+        let sockPath = "/tmp/xf_cli_\(UUID().uuidString.prefix(12)).sock"
+        unlink(sockPath)
+        let lfd = socket(AF_UNIX, SOCK_STREAM, 0)
+        check(lfd >= 0, "socket() failed")
+        defer {
+            close(lfd)
+            unlink(sockPath)
+        }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(sockPath.utf8CString)
+        withUnsafeMutablePointer(to: &addr.sun_path) { sunPtr in
+            let raw = UnsafeMutableRawPointer(sunPtr).assumingMemoryBound(to: CChar.self)
+            for (i, b) in bytes.enumerated() { raw[i] = b }
+        }
+        let brc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(lfd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        }
+        check(brc == 0 && listen(lfd, 2) == 0, "bind/listen failed")
+
+        let accepted = DispatchSemaphore(value: 0)
+        let peerClosed = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            let cfd = accept(lfd, nil, nil)
+            guard cfd >= 0 else { return }
+            accepted.signal()
+            var buf = [UInt8](repeating: 0, count: 256)
+            while Darwin.recv(cfd, &buf, buf.count, 0) > 0 {}
+            close(cfd)
+            peerClosed.signal()
+        }
+
+        let client = DaemonClient(socketPath: sockPath)
+        let token = client.startStream(XFRequest(op: "unlock_arm")) { _ in }
+        check(accepted.wait(timeout: .now() + 2.0) == .success, "client should connect")
+        check(token.hasNoSigPipeEnabled, "client socket must enable SO_NOSIGPIPE")
+        token.cancel()
+        token.cancel()
+        check(peerClosed.wait(timeout: .now() + 2.0) == .success, "stream cancel must cleanly shut down socket")
+    }
+
     static func main() {
         testASCIIKeyMapResolvesPrintablePasswordUnderAnyIME()
         testInjectorAbortsBeforeTypingOnUnmappableCharacter()
         testUnlockCoordinatorEmitsWillUnlockAndWakesSleepingDisplayBeforeTyping()
         testUnlockCoordinatorTripsCircuitBreakerAfterTwoFailedTypeAttempts()
         testS0ixSystemWakeWhileLockedImmediatelyRearmsDaemon()
-        print("All 5 AppCoreTests passed")
+        testS0ixWakeTransientSensorUnavailableRetriesBounded()
+        testRapidUnlockRelockIgnoresStale1500msTimer()
+        testDaemonClientStreamCancelDoesNotDoubleCloseFd()
+        print("All 8 AppCoreTests passed")
     }
 }

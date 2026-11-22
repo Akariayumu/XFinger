@@ -65,6 +65,9 @@ int xf_core_identify(const xf_sensor_info_t *info,
                      uint32_t *out_inliers);
 
 void xf_core_close(xf_session_t *s);
+
+void xf_cancel_flag_set(volatile int *flag);
+int  xf_cancel_flag_get(const volatile int *flag);
 const char *xf_core_error_string(int err);
 
 #ifdef __cplusplus

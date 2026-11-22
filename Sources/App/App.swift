@@ -53,6 +53,8 @@ final class LiveUnlockEnvironment: UnlockCoordinatorEnvironment {
             guard let self = self else { return }
             if evt.kind == "unlock_secret", let secret = evt.password {
                 self.coordinator?.handleDaemonUnlockSecret(secret)
+            } else if evt.kind == "error" {
+                self.coordinator?.handleDaemonStreamError(code: evt.code, message: evt.message)
             }
         }
     }
@@ -84,6 +86,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        signal(SIGPIPE, SIG_IGN)
         liveEnv = LiveUnlockEnvironment(client: client)
         coordinator = UnlockCoordinator(env: liveEnv, settings: .shared)
         liveEnv.coordinator = coordinator

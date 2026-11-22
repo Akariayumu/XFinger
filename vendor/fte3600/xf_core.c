@@ -251,13 +251,26 @@ static void session_io_clear_error(void *context) {
     }
 }
 
+void xf_cancel_flag_set(volatile int *flag) {
+    if (flag) {
+        __atomic_store_n((int *)(uintptr_t)flag, 1, __ATOMIC_SEQ_CST);
+    }
+}
+
+int xf_cancel_flag_get(const volatile int *flag) {
+    if (!flag) {
+        return 0;
+    }
+    return __atomic_load_n((const int *)(uintptr_t)flag, __ATOMIC_SEQ_CST);
+}
+
 #ifdef __APPLE__
 static uint32_t iokit_spi(void *ctx, uint8_t *buf, size_t len) {
     struct xf_iokit_ctx *io = (struct xf_iokit_ctx *)ctx;
     if (!buf || len == 0 || len > kFocalTechSPIMaxTransfer || len > io->shared_size) {
         return UINT32_C(0x80000001);
     }
-    if (io->cancel_flag && *io->cancel_flag) {
+    if (xf_cancel_flag_get(io->cancel_flag)) {
         return UINT32_C(0x80000002);
     }
     memcpy((void *)(uintptr_t)io->shared_addr, buf, len);
@@ -289,7 +302,7 @@ static uint32_t iokit_reset(void *ctx, int level) {
 
 static int iokit_wait_irq(void *ctx, uint32_t timeout_ms) {
     struct xf_iokit_ctx *io = (struct xf_iokit_ctx *)ctx;
-    if (io->cancel_flag && *io->cancel_flag) {
+    if (xf_cancel_flag_get(io->cancel_flag)) {
         return XF_ERR_CANCELLED;
     }
 
@@ -332,7 +345,7 @@ static int iokit_wait_irq(void *ctx, uint32_t timeout_ms) {
         if (timeout_ms == 0) {
             return 0;
         }
-        if (io->cancel_flag && *io->cancel_flag) {
+        if (xf_cancel_flag_get(io->cancel_flag)) {
             return XF_ERR_CANCELLED;
         }
     }
@@ -357,7 +370,7 @@ static uint32_t iokit_clock_ms(void *ctx) {
 
 static int iokit_is_cancelled(void *ctx) {
     struct xf_iokit_ctx *io = (struct xf_iokit_ctx *)ctx;
-    return (io->cancel_flag && *io->cancel_flag) ? 1 : 0;
+    return xf_cancel_flag_get(io->cancel_flag);
 }
 #endif /* __APPLE__ */
 
@@ -597,7 +610,6 @@ static int wait_fw_or_raw_release(xf_session_t *s, uint32_t timeout_ms) {
         }
         uint64_t elapsed = s->dev_cfg.io.clock_ms(s->dev_cfg.io.context) - start;
         if (elapsed >= timeout_ms) {
-            s->needs_reopen = 1;
             return XF_ERR_TIMEOUT;
         }
         uint32_t rem = timeout_ms - (uint32_t)elapsed;

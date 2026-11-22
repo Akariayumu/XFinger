@@ -29,10 +29,18 @@ sudo ln -sfn "$CLI_DIR/xfingerctl" /usr/local/bin/xfingerctl
 
 sudo install -m 0644 -o root -g wheel Resources/io.xstation.xfingerd.plist "$DAEMON_PLIST"
 sudo launchctl bootout system/io.xstation.xfingerd 2>/dev/null || true
+for _ in $(seq 1 20); do
+    sudo launchctl print system/io.xstation.xfingerd >/dev/null 2>&1 || break
+    sleep 0.1
+done
 sudo launchctl bootstrap system "$DAEMON_PLIST"
 
 echo "==> Installing /Applications/XFinger.app and user LaunchAgent"
 launchctl bootout "gui/$(id -u)/io.xstation.xfinger.agent" 2>/dev/null || true
+for _ in $(seq 1 20); do
+    launchctl print "gui/$(id -u)/io.xstation.xfinger.agent" >/dev/null 2>&1 || break
+    sleep 0.1
+done
 pkill -x XFinger 2>/dev/null || true
 sudo rm -rf /Applications/XFinger.app
 sudo cp -R build/XFinger.app /Applications/XFinger.app
@@ -42,6 +50,14 @@ mkdir -p "$HOME/Library/LaunchAgents"
 cp Resources/io.xstation.xfinger.agent.plist "$AGENT_PLIST"
 if launchctl print "gui/$(id -u)" >/dev/null 2>&1; then
     launchctl bootstrap "gui/$(id -u)" "$AGENT_PLIST"
+fi
+
+POWERKEY_INSTALL_SH="${POWERKEY_INSTALL_SH:-$(pwd)/../../xstation-v2-hackintosh/tools/powerkey/install.sh}"
+if [[ -f "$POWERKEY_INSTALL_SH" ]]; then
+    echo "==> Updating PowerKeyDialog suppression hook ($POWERKEY_INSTALL_SH)"
+    bash "$POWERKEY_INSTALL_SH"
+else
+    echo "==> Note: ensure updated tools/powerkey/install.sh from xstation-v2-hackintosh is also installed."
 fi
 
 echo "==> XFinger installed. Grant Accessibility to /Applications/XFinger.app in System Settings -> Privacy & Security -> Accessibility."

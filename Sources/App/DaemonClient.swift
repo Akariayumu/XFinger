@@ -5,29 +5,72 @@ import Foundation
 public final class DaemonStreamToken {
     private let lock = NSLock()
     private var fd: Int32
-    private var closed = false
+    private var cancelled = false
+    private var readerActive = false
+    public let hasNoSigPipeEnabled: Bool
 
-    init(fd: Int32) {
+    init(fd: Int32, readerWillOwnClose: Bool) {
         self.fd = fd
+        self.readerActive = readerWillOwnClose
+        if fd >= 0 {
+            var val: Int32 = 0
+            var len = socklen_t(MemoryLayout<Int32>.size)
+            if getsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &val, &len) == 0 {
+                self.hasNoSigPipeEnabled = (val != 0)
+            } else {
+                self.hasNoSigPipeEnabled = false
+            }
+        } else {
+            self.hasNoSigPipeEnabled = false
+        }
+    }
+
+    deinit {
+        lock.lock()
+        let shouldClose = (!readerActive && fd >= 0)
+        let targetFd = fd
+        if shouldClose {
+            fd = -1
+        }
+        lock.unlock()
+        if shouldClose {
+            Darwin.close(targetFd)
+        }
     }
 
     public func cancel() {
         lock.lock()
-        guard !closed else {
+        guard !cancelled else {
             lock.unlock()
             return
         }
-        closed = true
+        cancelled = true
         let currentFd = fd
-        fd = -1
+        let closeImmediately = !readerActive
+        if closeImmediately {
+            fd = -1
+        }
         lock.unlock()
 
         if currentFd >= 0 {
             let msg = "{\"op\":\"cancel\"}\n"
             _ = msg.withCString { ptr in
-                Darwin.send(currentFd, ptr, strlen(ptr), 0)
+                Darwin.send(currentFd, ptr, strlen(ptr), MSG_DONTWAIT)
             }
             Darwin.shutdown(currentFd, SHUT_RDWR)
+            if closeImmediately {
+                Darwin.close(currentFd)
+            }
+        }
+    }
+
+    fileprivate func finishReader() {
+        lock.lock()
+        readerActive = false
+        let currentFd = fd
+        fd = -1
+        lock.unlock()
+        if currentFd >= 0 {
             Darwin.close(currentFd)
         }
     }
@@ -44,6 +87,9 @@ public final class DaemonClient {
     private func connectSocket() -> Int32 {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return -1 }
+
+        var one: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
@@ -145,15 +191,19 @@ public final class DaemonClient {
     @discardableResult
     public func startStream(_ request: XFRequest, onEvent: @escaping (XFEvent) -> Void) -> DaemonStreamToken {
         let fd = connectSocket()
-        let token = DaemonStreamToken(fd: fd)
         guard fd >= 0 else {
+            let token = DaemonStreamToken(fd: -1, readerWillOwnClose: false)
             DispatchQueue.main.async {
                 onEvent(XFEvent(kind: "error", code: "daemon_unreachable", message: "无法连接 xfingerd 守护进程"))
             }
             return token
         }
 
+        let token = DaemonStreamToken(fd: fd, readerWillOwnClose: true)
         ioQueue.async { [weak self] in
+            defer {
+                token.finishReader()
+            }
             guard let self = self else {
                 token.cancel()
                 return

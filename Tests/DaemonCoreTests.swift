@@ -64,6 +64,8 @@ final class ScriptedSensorBackend: SensorOperating {
         return .success(chipInfo)
     }
 
+    func setCancelToken(_ token: SensorCancelToken) {}
+
     func waitAndCapture(timeoutMs: UInt32) -> SensorCaptureResult {
         guard !scriptedCaptures.isEmpty else {
             return .timeout
@@ -244,6 +246,163 @@ struct DaemonCoreTests {
         check((perms & 0o777) == 0o700, "expected directory mode 0700, got \(String(perms, radix: 8))")
     }
 
+    static func testSystemKeychainBackendRoundTripInExplicitKeychainFile() throws {
+        let kcURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xf_test_\(UUID().uuidString).keychain-db")
+        defer { try? FileManager.default.removeItem(at: kcURL) }
+
+        let backend = try SystemKeychainBackend.createTemporaryForTesting(at: kcURL.path, password: "kc-test-password")
+        let payload = Data("TestKeychainSecret#99".utf8)
+        check(backend.writeSecret(account: "akunai", data: payload) == errSecSuccess, "explicit file keychain write must succeed")
+        switch backend.readSecret(account: "akunai") {
+        case .success(let out):
+            check(out == payload, "explicit file keychain roundtrip payload mismatch")
+        case .failure(let st):
+            check(false, "explicit file keychain read failed with status \(st.status)")
+        }
+        check(backend.deleteSecret(account: "akunai") == errSecSuccess, "explicit file keychain delete must succeed")
+    }
+
+    static func testSocketServerRejectsUnauthorizedCancelAndAllowsConcurrentStatus() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("xf_srv_\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let sockPath = "/tmp/xf_test_\(UUID().uuidString.prefix(12)).sock"
+        defer { unlink(sockPath) }
+
+        let tStore = TemplateStore(baseDirectory: tmp)
+        _ = try tStore.saveFinger(uid: 501, fingerId: "f1", label: "Thumb", templateData: Data([1, 2, 3, 4]))
+        let verifier = MockPasswordVerifier()
+        verifier.validPasswords["akunai"] = "Pass#1"
+        let sStore = SecretStore(verifier: verifier, keychain: InMemoryKeychainBackend())
+        try sStore.saveUnlockPassword(username: "akunai", password: "Pass#1")
+
+        // Peer validator that marks first client authorized and second client unauthorized
+        final class SequencePeerValidator: PeerValidating {
+            let lock = NSLock()
+            var nextAuthorizedQueue: [Bool] = []
+            func validatePeer(fd: Int32) -> PeerInfo? {
+                lock.lock()
+                let auth = nextAuthorizedQueue.isEmpty ? true : nextAuthorizedQueue.removeFirst()
+                lock.unlock()
+                return PeerInfo(uid: auth ? 501 : 502, pid: getpid(), executablePath: "/Applications/XFinger.app/Contents/MacOS/XFinger", isAuthorizedClient: auth)
+            }
+            func currentConsoleState() -> ConsoleSessionState {
+                return ConsoleSessionState(consoleUid: 501, username: "akunai", isScreenLocked: true)
+            }
+        }
+
+        final class BlockingSensor: SensorOperating {
+            let started = DispatchSemaphore(value: 0)
+            var cancelToken: SensorCancelToken?
+            func openSession() -> Result<SensorChipSummary, SensorBackendError> {
+                return .success(SensorChipSummary(backendModel: 0x9361, chipId: 0x9361, width: 64, height: 80))
+            }
+            func setCancelToken(_ token: SensorCancelToken) {
+                cancelToken = token
+            }
+            func waitAndCapture(timeoutMs: UInt32) -> SensorCaptureResult {
+                started.signal()
+                for _ in 0..<40 {
+                    if cancelToken?.isCancelled == true {
+                        return .cancelled
+                    }
+                    usleep(25_000)
+                }
+                return .captured(Data(repeating: 0xAA, count: 64 * 80))
+            }
+            func waitFingerUp(timeoutMs: UInt32) -> Bool { return true }
+            func identify(pixels: Data, chip: SensorChipSummary, templates: [Data]) -> SensorIdentifyResult {
+                return .matched(index: 0, inliers: 12)
+            }
+            func beginEnrollment(chip: SensorChipSummary) -> SensorEnrollHandle? { return nil }
+            func closeSession() {}
+        }
+
+        let peerVal = SequencePeerValidator()
+        peerVal.nextAuthorizedQueue = [true, false, true, true]
+        let blockingSensor = BlockingSensor()
+        let server = DaemonSocketServer(
+            socketPath: sockPath,
+            templateStore: tStore,
+            secretStore: sStore,
+            peerValidator: peerVal,
+            customSensor: blockingSensor
+        )
+        try server.startListening()
+        defer { server.stopListening() }
+
+        func sendOneShot(_ op: String) -> XFEvent? {
+            let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+            guard fd >= 0 else { return nil }
+            defer { close(fd) }
+            var addr = sockaddr_un()
+            addr.sun_family = sa_family_t(AF_UNIX)
+            let bytes = Array(sockPath.utf8CString)
+            withUnsafeMutablePointer(to: &addr.sun_path) { sunPtr in
+                let raw = UnsafeMutableRawPointer(sunPtr).assumingMemoryBound(to: CChar.self)
+                for (i, b) in bytes.enumerated() { raw[i] = b }
+            }
+            let rc = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+            }
+            guard rc == 0 else { return nil }
+            let msg = "{\"op\":\"\(op)\"}\n"
+            _ = msg.withCString { Darwin.send(fd, $0, strlen($0), 0) }
+            var buf = [UInt8](repeating: 0, count: 4096)
+            let n = Darwin.recv(fd, &buf, buf.count, 0)
+            guard n > 0, let line = Data(buf.prefix(n)).split(separator: 0x0A).first else { return nil }
+            return try? JSONDecoder().decode(XFEvent.self, from: Data(line))
+        }
+
+        // 1. Start authorized unlock_arm in background
+        var armEvents: [XFEvent] = []
+        let armDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            if let evt = sendOneShot("unlock_arm") {
+                armEvents.append(evt)
+            }
+            armDone.signal()
+        }
+        check(blockingSensor.started.wait(timeout: .now() + 2.0) == .success, "unlock_arm should enter waitAndCapture")
+
+        // 2. Unauthorized peer sends "cancel" -> MUST be rejected with unauthorized_peer and NOT cancel unlock_arm!
+        let unauthReply = sendOneShot("cancel")
+        check(unauthReply?.code == "unauthorized_peer", "unauthenticated cancel must return unauthorized_peer")
+        check(blockingSensor.cancelToken?.isCancelled == false, "unauthenticated cancel must NOT cancel active sensor token")
+
+        // 3. Authorized "list_fingers" completes immediately (< 200ms) while sensorQueue is busy!
+        let t0 = Date()
+        let listReply = sendOneShot("list_fingers")
+        let elapsed = Date().timeIntervalSince(t0)
+        check(listReply?.kind == "fingers" && listReply?.fingers?.count == 1, "list_fingers should succeed concurrently")
+        check(elapsed < 0.3, "list_fingers must not block behind sensorQueue (took \(elapsed)s)")
+
+        // 4. Authorized "cancel" cleanly cancels active unlock_arm
+        let authCancel = sendOneShot("cancel")
+        check(authCancel?.kind == "ok", "authorized cancel must return ok")
+        check(armDone.wait(timeout: .now() + 2.0) == .success, "cancelled unlock_arm should exit promptly")
+        check(armEvents.isEmpty, "cancelled unlock_arm must not release unlock_secret")
+    }
+
+    static func testSystemPeerValidatorLivePidAndRequirementPinning() throws {
+        let req = SystemPeerValidator.codeSigningRequirementString(certCN: "XFinger Dev Signing")
+        check(!req.contains("anchor trusted"), "requirement must pin leaf CN without broad anchor trusted bypass")
+        check(req == "certificate leaf[subject.CN] = \"XFinger Dev Signing\"", "unexpected requirement string: \(req)")
+
+        var fds: [Int32] = [-1, -1]
+        check(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0, "socketpair must succeed")
+        defer {
+            close(fds[0])
+            close(fds[1])
+        }
+        let selfExec = CommandLine.arguments[0]
+        let validator = SystemPeerValidator(expectedAppPath: selfExec, certCN: "XFinger Dev Signing")
+        let info = validator.validatePeer(fd: fds[0])
+        check(info != nil, "validatePeer should resolve live socketpair peer")
+        check(info?.pid == getpid(), "validatePeer should report live peer PID")
+        check(info?.isAuthorizedClient == false, "unsigned test binary must NOT be authorized for XFinger Dev Signing")
+    }
+
     static func main() {
         do {
             try testFourGateUnlockRejectsWhenScreenUnlocked()
@@ -253,7 +412,10 @@ struct DaemonCoreTests {
             try testSessionLostDuringS0ixDoesNotCountAsMiss()
             testRedactedDebugDescriptionNeverContainsPassword()
             try testTemplateStoreEnforcesMaxFiveFingersAndPermissions()
-            print("All 7 DaemonCoreTests passed")
+            try testSystemKeychainBackendRoundTripInExplicitKeychainFile()
+            try testSocketServerRejectsUnauthorizedCancelAndAllowsConcurrentStatus()
+            try testSystemPeerValidatorLivePidAndRequirementPinning()
+            print("All 10 DaemonCoreTests passed")
         } catch {
             FileHandle.standardError.write("Unexpected error in DaemonCoreTests: \(error)\n".data(using: .utf8)!)
             exit(1)

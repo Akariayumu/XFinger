@@ -11,14 +11,18 @@ APP="build/XFinger.app"
 bash scripts/build-core.sh
 
 echo "==> Building build/xfingerd"
+clang -O2 -Wall -Wextra -Werror -target "$TARGET" -c Sources/Daemon/SysKeychain.c -o build/SysKeychain.o
 swiftc -O -warnings-as-errors -target "$TARGET" \
     -I vendor/fte3600 \
+    -import-objc-header Sources/Daemon/SysKeychain.h \
     Sources/Shared/XFingerIPC.swift \
     Sources/Daemon/TemplateStore.swift \
     Sources/Daemon/SecretStore.swift \
     Sources/Daemon/PeerValidator.swift \
     Sources/Daemon/DaemonServer.swift \
     Sources/Daemon/main.swift \
+    build/SysKeychain.o \
+    -framework Security \
     -L build -lfte3600core -Xlinker -rpath -Xlinker @loader_path \
     -o build/xfingerd
 

@@ -21,11 +21,16 @@ public protocol UnlockCoordinatorEnvironment: AnyObject {
 }
 
 public final class UnlockCoordinator {
+    private static let maxTransientWakeRetries = 3
+    private static let transientWakeRetryDelay: TimeInterval = 0.2
+
     private let env: UnlockCoordinatorEnvironment
     private let settings: AppSettings
 
     public private(set) var state: UnlockCoordinatorState = .unlocked
     public private(set) var typeAttemptsInCurrentLock: Int = 0
+    private var lockEpoch: UInt64 = 0
+    private var transientWakeRetries: Int = 0
     public var onStatusMessage: ((String) -> Void)?
 
     public init(env: UnlockCoordinatorEnvironment, settings: AppSettings = .shared) {
@@ -44,9 +49,12 @@ public final class UnlockCoordinator {
     public func setAutoUnlockEnabled(_ enabled: Bool) {
         settings.autoUnlockEnabled = enabled
         if !enabled {
+            lockEpoch &+= 1
+            transientWakeRetries = 0
             env.cancelDaemonUnlockArm()
             state = .disabled
         } else if env.isScreenCurrentlyLocked() && state != .trippedForCurrentLock {
+            transientWakeRetries = 0
             state = .armed
             env.startDaemonUnlockArm()
         } else if !env.isScreenCurrentlyLocked() {
@@ -55,7 +63,9 @@ public final class UnlockCoordinator {
     }
 
     public func handleScreenLocked() {
+        lockEpoch &+= 1
         typeAttemptsInCurrentLock = 0
+        transientWakeRetries = 0
         guard settings.autoUnlockEnabled else {
             state = .disabled
             return
@@ -65,7 +75,9 @@ public final class UnlockCoordinator {
     }
 
     public func handleScreenUnlocked() {
+        lockEpoch &+= 1
         typeAttemptsInCurrentLock = 0
+        transientWakeRetries = 0
         env.cancelDaemonUnlockArm()
         state = settings.autoUnlockEnabled ? .unlocked : .disabled
     }
@@ -79,9 +91,50 @@ public final class UnlockCoordinator {
         }
         // S0ix wake while locked: cancel stale pre-sleep arm and immediately re-arm so
         // a finger already resting on the power button captures right away.
+        lockEpoch &+= 1
+        transientWakeRetries = 0
         env.cancelDaemonUnlockArm()
         state = .armed
         env.startDaemonUnlockArm()
+    }
+
+    public func handleDaemonStreamError(code: String?, message: String? = nil) {
+        guard settings.autoUnlockEnabled,
+              state != .trippedForCurrentLock,
+              env.isScreenCurrentlyLocked() else {
+            return
+        }
+
+        switch code {
+        case "sensor_unavailable", "daemon_unreachable", "session_lost", "ipc_error":
+            guard transientWakeRetries < Self.maxTransientWakeRetries else {
+                onStatusMessage?(message ?? "指纹传感器暂未就绪，请手动输入密码")
+                return
+            }
+            transientWakeRetries += 1
+            let epochSnapshot = lockEpoch
+            env.scheduleAfter(Self.transientWakeRetryDelay) { [weak self] in
+                guard let self = self,
+                      self.lockEpoch == epochSnapshot,
+                      self.settings.autoUnlockEnabled,
+                      self.state != .trippedForCurrentLock,
+                      self.env.isScreenCurrentlyLocked() else {
+                    return
+                }
+                self.state = .armed
+                self.env.startDaemonUnlockArm()
+            }
+
+        case "backed_off", "password_outdated", "password_not_set":
+            state = .trippedForCurrentLock
+            env.cancelDaemonUnlockArm()
+            if let msg = message, !msg.isEmpty {
+                onStatusMessage?(msg)
+            }
+
+        default:
+            break
+        }
     }
 
     public func handleDaemonUnlockSecret(_ secret: String) {
@@ -100,6 +153,7 @@ public final class UnlockCoordinator {
             return
         }
 
+        transientWakeRetries = 0
         state = .injecting
 
         // 1. Suppress PowerKeyDialog before waking or injecting
@@ -122,8 +176,9 @@ public final class UnlockCoordinator {
 
         // 4. Verify unlock outcome after 1.5s; trip circuit breaker after 2 failed attempts
         let attemptSnapshot = typeAttemptsInCurrentLock
+        let epochSnapshot = lockEpoch
         env.scheduleAfter(1.5) { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.lockEpoch == epochSnapshot else { return }
             if !self.env.isScreenCurrentlyLocked() {
                 self.typeAttemptsInCurrentLock = 0
                 self.state = self.settings.autoUnlockEnabled ? .unlocked : .disabled

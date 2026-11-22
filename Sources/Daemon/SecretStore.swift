@@ -44,46 +44,102 @@ public final class OpenDirectoryPasswordVerifier: PasswordVerifying {
 
 public final class SystemKeychainBackend: KeychainStoring {
     private let service: String
+    private let keychainPath: String
+    private let lock = NSLock()
+    private var cachedKeychain: SecKeychain?
 
-    public init(service: String = XFingerConstants.keychainService) {
+    public init(
+        service: String = XFingerConstants.keychainService,
+        keychainPath: String = "/Library/Keychains/System.keychain"
+    ) {
         self.service = service
+        self.keychainPath = keychainPath
+    }
+
+    private init(service: String, keychainPath: String, openedKeychain: SecKeychain) {
+        self.service = service
+        self.keychainPath = keychainPath
+        self.cachedKeychain = openedKeychain
+    }
+
+    public static func createTemporaryForTesting(
+        at path: String,
+        password: String,
+        service: String = XFingerConstants.keychainService
+    ) throws -> SystemKeychainBackend {
+        var unmanagedKc: Unmanaged<SecKeychain>?
+        let st = path.withCString { cPath in
+            password.withCString { cPw in
+                xf_syskc_create_temp(cPath, cPw, &unmanagedKc)
+            }
+        }
+        guard st == errSecSuccess, let valid = unmanagedKc?.takeRetainedValue() else {
+            throw KeychainStatusError(st == errSecSuccess ? errSecInternalError : st)
+        }
+        return SystemKeychainBackend(service: service, keychainPath: path, openedKeychain: valid)
+    }
+
+    private func resolveKeychain() -> Result<SecKeychain, KeychainStatusError> {
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = cachedKeychain {
+            return .success(existing)
+        }
+        var unmanagedKc: Unmanaged<SecKeychain>?
+        let st = keychainPath.withCString { cPath in
+            xf_syskc_open(cPath, &unmanagedKc)
+        }
+        guard st == errSecSuccess, let valid = unmanagedKc?.takeRetainedValue() else {
+            return .failure(KeychainStatusError(st == errSecSuccess ? errSecNoSuchKeychain : st))
+        }
+        cachedKeychain = valid
+        return .success(valid)
     }
 
     public func writeSecret(account: String, data: Data) -> OSStatus {
-        _ = deleteSecret(account: account)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecValueData as String: data,
-        ]
-        return SecItemAdd(query as CFDictionary, nil)
+        guard case .success(let kc) = resolveKeychain() else {
+            if case .failure(let err) = resolveKeychain() { return err.status }
+            return errSecNoSuchKeychain
+        }
+        return service.withCString { cSvc in
+            account.withCString { cAcc in
+                data.withUnsafeBytes { rawBuf in
+                    guard let base = rawBuf.baseAddress else { return errSecParam }
+                    return xf_syskc_write_generic(kc, cSvc, cAcc, base, rawBuf.count)
+                }
+            }
+        }
     }
 
     public func readSecret(account: String) -> Result<Data, KeychainStatusError> {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess, let data = item as? Data else {
-            return .failure(KeychainStatusError(status == errSecSuccess ? errSecDecode : status))
+        switch resolveKeychain() {
+        case .failure(let err):
+            return .failure(err)
+        case .success(let kc):
+            var unmanagedData: Unmanaged<CFData>?
+            let st = service.withCString { cSvc in
+                account.withCString { cAcc in
+                    xf_syskc_read_generic(kc, cSvc, cAcc, &unmanagedData)
+                }
+            }
+            guard st == errSecSuccess, let out = unmanagedData?.takeRetainedValue() as Data? else {
+                return .failure(KeychainStatusError(st == errSecSuccess ? errSecDecode : st))
+            }
+            return .success(out)
         }
-        return .success(data)
     }
 
     public func deleteSecret(account: String) -> OSStatus {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
-        let status = SecItemDelete(query as CFDictionary)
-        return (status == errSecItemNotFound) ? errSecSuccess : status
+        switch resolveKeychain() {
+        case .failure(let err):
+            return err.status
+        case .success(let kc):
+            return service.withCString { cSvc in
+                account.withCString { cAcc in
+                    xf_syskc_delete_generic(kc, cSvc, cAcc)
+                }
+            }
+        }
     }
 }
 
