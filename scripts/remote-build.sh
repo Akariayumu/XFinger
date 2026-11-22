@@ -80,5 +80,5 @@ elif [[ "$MODE" == "--test" ]]; then
 else
     echo "==> Building xfinger suite on Mac"
     printf '%s\n' "$MAC_PASSWORD" | sshpass -e ssh "${SSH_OPTS[@]}" "$TARGET_HOST" \
-        "read -r PW; security unlock-keychain -p \"\$PW\" login.keychain-db 2>/dev/null || true; cd $REMOTE_DIR && bash scripts/build-app.sh $*"
+        "read -r PW; security unlock-keychain -p \"\$PW\" login.keychain-db 2>/dev/null || true; cd $REMOTE_DIR && KEYCHAIN_PASSWORD=\"\$PW\" bash scripts/build-app.sh $*"
 fi

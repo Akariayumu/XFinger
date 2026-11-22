@@ -42,6 +42,7 @@ if [[ -f Tests/AppCoreTests.swift ]]; then
         Sources/App/PasswordInjector.swift \
         Sources/App/UnlockCoordinator.swift \
         Tests/AppCoreTests.swift \
+        -framework Carbon -framework CoreGraphics \
         -o build/AppCoreTests
     ./build/AppCoreTests
 fi

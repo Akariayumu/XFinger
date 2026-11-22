@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: BSD-3-Clause
+import Foundation
+
+public enum UnlockCoordinatorState: Equatable {
+    case unlocked
+    case armed
+    case injecting
+    case trippedForCurrentLock
+    case disabled
+}
+
+public protocol UnlockCoordinatorEnvironment: AnyObject {
+    func isScreenCurrentlyLocked() -> Bool
+    func isMainDisplayAsleep() -> Bool
+    func emitWillUnlockNotification()
+    func wakeDisplayAndWait150ms()
+    func injectPassword(_ password: inout String) -> Result<Void, InjectorError>
+    func startDaemonUnlockArm()
+    func cancelDaemonUnlockArm()
+    func scheduleAfter(_ seconds: TimeInterval, _ work: @escaping () -> Void)
+}
+
+public final class UnlockCoordinator {
+    private let env: UnlockCoordinatorEnvironment
+    private let settings: AppSettings
+
+    public private(set) var state: UnlockCoordinatorState = .unlocked
+    public private(set) var typeAttemptsInCurrentLock: Int = 0
+    public var onStatusMessage: ((String) -> Void)?
+
+    public init(env: UnlockCoordinatorEnvironment, settings: AppSettings = .shared) {
+        self.env = env
+        self.settings = settings
+    }
+
+    public func syncInitialState() {
+        if env.isScreenCurrentlyLocked() {
+            handleScreenLocked()
+        } else {
+            state = settings.autoUnlockEnabled ? .unlocked : .disabled
+        }
+    }
+
+    public func setAutoUnlockEnabled(_ enabled: Bool) {
+        settings.autoUnlockEnabled = enabled
+        if !enabled {
+            env.cancelDaemonUnlockArm()
+            state = .disabled
+        } else if env.isScreenCurrentlyLocked() && state != .trippedForCurrentLock {
+            state = .armed
+            env.startDaemonUnlockArm()
+        } else if !env.isScreenCurrentlyLocked() {
+            state = .unlocked
+        }
+    }
+
+    public func handleScreenLocked() {
+        typeAttemptsInCurrentLock = 0
+        guard settings.autoUnlockEnabled else {
+            state = .disabled
+            return
+        }
+        state = .armed
+        env.startDaemonUnlockArm()
+    }
+
+    public func handleScreenUnlocked() {
+        typeAttemptsInCurrentLock = 0
+        env.cancelDaemonUnlockArm()
+        state = settings.autoUnlockEnabled ? .unlocked : .disabled
+    }
+
+    public func handleSystemDidWake() {
+        guard settings.autoUnlockEnabled else { return }
+        guard state != .trippedForCurrentLock else { return }
+        guard env.isScreenCurrentlyLocked() else {
+            handleScreenUnlocked()
+            return
+        }
+        // S0ix wake while locked: cancel stale pre-sleep arm and immediately re-arm so
+        // a finger already resting on the power button captures right away.
+        env.cancelDaemonUnlockArm()
+        state = .armed
+        env.startDaemonUnlockArm()
+    }
+
+    public func handleDaemonUnlockSecret(_ secret: String) {
+        var passwordCopy = secret
+        defer {
+            PasswordInjector.zeroOutString(&passwordCopy)
+        }
+        guard settings.autoUnlockEnabled,
+              state != .trippedForCurrentLock,
+              env.isScreenCurrentlyLocked() else {
+            return
+        }
+        guard typeAttemptsInCurrentLock < XFingerConstants.maxTypeAttemptsPerLock else {
+            state = .trippedForCurrentLock
+            env.cancelDaemonUnlockArm()
+            return
+        }
+
+        state = .injecting
+
+        // 1. Suppress PowerKeyDialog before waking or injecting
+        env.emitWillUnlockNotification()
+
+        // 2. Wake sleeping display if needed and wait 150ms for lock-screen field focus
+        if env.isMainDisplayAsleep() {
+            env.wakeDisplayAndWait150ms()
+        }
+
+        // 3. Inject password via ASCII keymap + private CGEventSource
+        typeAttemptsInCurrentLock += 1
+        let injectRes = env.injectPassword(&passwordCopy)
+        if case .failure(let err) = injectRes {
+            onStatusMessage?("密码自动输入失败（\(err)），请手动输入密码")
+            state = .trippedForCurrentLock
+            env.cancelDaemonUnlockArm()
+            return
+        }
+
+        // 4. Verify unlock outcome after 1.5s; trip circuit breaker after 2 failed attempts
+        let attemptSnapshot = typeAttemptsInCurrentLock
+        env.scheduleAfter(1.5) { [weak self] in
+            guard let self = self else { return }
+            if !self.env.isScreenCurrentlyLocked() {
+                self.typeAttemptsInCurrentLock = 0
+                self.state = self.settings.autoUnlockEnabled ? .unlocked : .disabled
+                return
+            }
+            if attemptSnapshot >= XFingerConstants.maxTypeAttemptsPerLock {
+                self.state = .trippedForCurrentLock
+                self.env.cancelDaemonUnlockArm()
+                self.onStatusMessage?("连续自动输入未解锁，已暂停本次锁屏自动输入，请手输密码")
+            } else if self.settings.autoUnlockEnabled {
+                self.state = .armed
+                self.env.startDaemonUnlockArm()
+            }
+        }
+    }
+}
