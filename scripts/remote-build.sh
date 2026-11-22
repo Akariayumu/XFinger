@@ -67,7 +67,7 @@ if [[ "$MODE" == "--test-core" ]]; then
     sshpass -e ssh "${SSH_OPTS[@]}" "$TARGET_HOST" "set -euo pipefail
 cd $REMOTE_DIR
 bash scripts/build-core.sh --test
-python3 -m unittest Tests/test_extract_firmware.py
+python3 -m unittest Tests/test_extract_firmware.py Tests/test_xfingerctl.py
 rm -rf /tmp/xfinger-fw-check
 python3 scripts/extract-firmware.py --destdir /tmp/xfinger-fw-check
 ls -la /tmp/xfinger-fw-check

@@ -1,6 +1,8 @@
 .DS_Store
 .testmac.env
 .superpowers/
+__pycache__/
+*.pyc
 build/
 *.o
 *.dSYM/

@@ -71,12 +71,19 @@ fi
 
 echo "==> Built $LIB_OUT"
 
-if [[ -f Sources/CLI/xfingerctl.c && "$UNAME_S" == "Darwin" ]]; then
-    "$CC_BIN" -arch x86_64 -mmacosx-version-min=14.0 -std=c11 -O2 -Wall -Wextra \
-        -I"$VDIR" Sources/CLI/xfingerctl.c \
-        -L"$OUT_DIR" -lfte3600core -Wl,-rpath,@loader_path \
-        -framework IOKit -framework CoreFoundation \
-        -o "$OUT_DIR/xfingerctl"
+if [[ -f Sources/CLI/xfingerctl.c ]]; then
+    if [[ "$UNAME_S" == "Darwin" ]]; then
+        "$CC_BIN" -arch x86_64 -mmacosx-version-min=14.0 -std=c11 -O2 -Wall -Wextra \
+            -I"$VDIR" Sources/CLI/xfingerctl.c \
+            -L"$OUT_DIR" -lfte3600core -Wl,-rpath,@loader_path \
+            -framework IOKit -framework CoreFoundation \
+            -o "$OUT_DIR/xfingerctl"
+    else
+        "$CC_BIN" -std=c11 -O2 -Wall -Wextra \
+            -I"$VDIR" Sources/CLI/xfingerctl.c \
+            -L"$OUT_DIR" -lfte3600core -Wl,-rpath,"$(pwd)/$OUT_DIR" \
+            -o "$OUT_DIR/xfingerctl"
+    fi
     echo "==> Built $OUT_DIR/xfingerctl"
 fi
 
