@@ -15,6 +15,7 @@ OSStatus xf_syskc_open(const char *path, SecKeychainRef *out_kc) {
     if (!path || !out_kc) {
         return errSecParam;
     }
+    (void)SecKeychainSetUserInteractionAllowed(FALSE);
     return SecKeychainOpen(path, out_kc);
 }
 
@@ -62,6 +63,22 @@ OSStatus xf_syskc_delete_generic(SecKeychainRef kc, const char *service, const c
     if (!kc || !service || !account) {
         return errSecParam;
     }
+    const UInt32 svc_len = (UInt32)strlen(service);
+    const UInt32 acc_len = (UInt32)strlen(account);
+    for (int guard = 0; guard < 8; ++guard) {
+        SecKeychainItemRef item = NULL;
+        OSStatus find_st = SecKeychainFindGenericPassword(
+            kc, svc_len, service, acc_len, account, NULL, NULL, &item);
+        if (find_st != errSecSuccess || !item) {
+            break;
+        }
+        OSStatus del_st = SecKeychainItemDelete(item);
+        CFRelease(item);
+        if (del_st != errSecSuccess) {
+            break;
+        }
+    }
+
     CFStringRef cf_service = CFStringCreateWithCString(kCFAllocatorDefault, service, kCFStringEncodingUTF8);
     CFStringRef cf_account = CFStringCreateWithCString(kCFAllocatorDefault, account, kCFStringEncodingUTF8);
     const void *kc_items[1] = {kc};

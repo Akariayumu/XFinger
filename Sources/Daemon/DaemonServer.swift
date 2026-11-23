@@ -297,6 +297,8 @@ public final class DaemonEngine {
     private let secretStore: SecretStore
     private let peerValidator: PeerValidating
     private let sensor: SensorOperating
+    private let lockTransitionPollUs: UInt32
+    private let lockTransitionMaxPolls: Int
 
     private let stateLock = NSLock()
     private var missesByUid: [uid_t: Int] = [:]
@@ -306,12 +308,16 @@ public final class DaemonEngine {
         templateStore: TemplateStore,
         secretStore: SecretStore,
         peerValidator: PeerValidating,
-        sensor: SensorOperating
+        sensor: SensorOperating,
+        lockTransitionPollUs: UInt32 = 50_000,
+        lockTransitionMaxPolls: Int = 30
     ) {
         self.templateStore = templateStore
         self.secretStore = secretStore
         self.peerValidator = peerValidator
         self.sensor = sensor
+        self.lockTransitionPollUs = lockTransitionPollUs
+        self.lockTransitionMaxPolls = lockTransitionMaxPolls
     }
 
     public func missCount(for uid: uid_t) -> Int {
@@ -469,6 +475,12 @@ public final class DaemonEngine {
         }
     }
 
+    private func logUnlock(_ message: String) {
+        if let data = "[xfingerd] unlock: \(message)\n".data(using: .utf8) {
+            FileHandle.standardError.write(data)
+        }
+    }
+
     public func runUnlockArmSession(
         peer: PeerInfo,
         isCancelled: () -> Bool,
@@ -481,45 +493,77 @@ public final class DaemonEngine {
         }
 
         // Gate 1 & Gate 3: Peer UID == console UID AND peer binary signature authorized
-        let auth = authorizeConsolePeer(peer)
-        guard case .success(let ctx) = auth else {
+        var auth = authorizeConsolePeer(peer)
+        guard case .success(var ctx) = auth else {
             if case .failure(let errEvt) = auth { _ = emit(errEvt) }
             return emitted
         }
 
-        // Gate 2 (initial check): Screen must be locked
+        // macOS Sequoia loginwindow posts com.apple.screenIsLocked ~170-350ms BEFORE
+        // LockScreen updates IOConsoleUsers["CGSSessionScreenIsLocked"]. Wait boundedly
+        // BEFORE opening the sensor so Gate 2 never races the lock transition.
+        if !ctx.isLocked {
+            var poll = 0
+            while poll < lockTransitionMaxPolls && !isCancelled() {
+                if lockTransitionPollUs > 0 {
+                    usleep(lockTransitionPollUs)
+                }
+                poll += 1
+                auth = authorizeConsolePeer(peer)
+                guard case .success(let latestCtx) = auth else {
+                    if case .failure(let errEvt) = auth { _ = emit(errEvt) }
+                    return emitted
+                }
+                ctx = latestCtx
+                if ctx.isLocked {
+                    logUnlock("console lock settled after \(poll) poll(s)")
+                    break
+                }
+            }
+        }
+
+        // Gate 2 (initial check): Screen must be locked before opening sensor
         guard ctx.isLocked else {
+            logUnlock("rejected: screen is not locked")
             _ = emit(XFEvent(kind: "error", code: "not_locked", message: "Screen is not locked"))
             return emitted
         }
 
         // Gate 4: Backoff check (< 5 misses in current lock cycle)
         if isBackedOff(for: ctx.uid) {
+            logUnlock("rejected: backed off for uid=\(ctx.uid)")
             _ = emit(XFEvent(kind: "error", backedOff: true, code: "backed_off", message: "Too many unrecognized touches; enter password"))
             return emitted
         }
 
         guard let loaded = try? templateStore.loadTemplates(uid: ctx.uid), !loaded.isEmpty else {
+            logUnlock("rejected: no enrolled templates for uid=\(ctx.uid)")
             _ = emit(XFEvent(kind: "error", code: "no_templates", message: "No enrolled fingerprints"))
             return emitted
         }
 
+        let tOpen0 = DispatchTime.now().uptimeNanoseconds
         guard case .success(let chip) = sensor.openSession() else {
+            logUnlock("sensor.openSession() failed")
             _ = emit(XFEvent(kind: "error", code: "sensor_unavailable", message: "Fingerprint sensor unavailable"))
             return emitted
         }
+        let openMs = Double(DispatchTime.now().uptimeNanoseconds - tOpen0) / 1_000_000.0
+        logUnlock("armed \(chip.displayName) in \(String(format: "%.1f", openMs)) ms (templates=\(loaded.count))")
         setCachedChipSummary(chip)
         defer {
             sensor.closeSession()
         }
 
         let tmplDatas = loaded.map { $0.data }
+        var consecutiveIoRecoveries = 0
         while !isCancelled() {
             let liveConsole = peerValidator.currentConsoleState()
             if liveConsole.consoleUid != ctx.uid || !liveConsole.isScreenLocked {
                 if !liveConsole.isScreenLocked {
                     noteScreenUnlocked(uid: ctx.uid)
                 }
+                logUnlock("session unlocked; disarming")
                 _ = emit(XFEvent(kind: "error", code: "not_locked", message: "Session unlocked"))
                 return emitted
             }
@@ -528,21 +572,33 @@ public final class DaemonEngine {
             case .timeout:
                 continue
             case .cancelled:
+                logUnlock("cancelled")
                 return emitted
             case .sessionLost:
                 // S0ix sleep occurred: do NOT count as a finger miss!
+                logUnlock("session lost across sleep")
                 _ = emit(XFEvent(kind: "error", code: "session_lost", message: "Sensor session reset across sleep"))
                 return emitted
             case .ioError(let msg):
+                if !isCancelled() && consecutiveIoRecoveries < 2 {
+                    consecutiveIoRecoveries += 1
+                    logUnlock("ioError (\(msg)); recovery reopen #\(consecutiveIoRecoveries)")
+                    if case .success(let reopened) = sensor.openSession(), reopened == chip {
+                        continue
+                    }
+                }
+                logUnlock("unrecoverable ioError: \(msg)")
                 _ = emit(XFEvent(kind: "error", code: "sensor_io", message: msg))
                 return emitted
             case .captured(var pixels):
+                consecutiveIoRecoveries = 0
                 defer {
                     pixels.resetBytes(in: 0..<pixels.count)
                 }
                 let idResult = sensor.identify(pixels: pixels, chip: chip, templates: tmplDatas)
                 switch idResult {
                 case .lowQuality:
+                    logUnlock("low_quality touch")
                     if !emit(XFEvent(kind: "retry", code: "low_quality", message: "Touch lightly on the center of the power button")) {
                         return emitted
                     }
@@ -550,6 +606,7 @@ public final class DaemonEngine {
 
                 case .noMatch:
                     let misses = recordMiss(for: ctx.uid)
+                    logUnlock("no_match (\(misses)/\(XFingerConstants.maxMissesPerLock))")
                     if misses >= XFingerConstants.maxMissesPerLock {
                         _ = emit(XFEvent(kind: "error", backedOff: true, code: "backed_off", message: "5 unrecognized attempts; password required"))
                         return emitted
@@ -560,15 +617,17 @@ public final class DaemonEngine {
                     _ = sensor.waitFingerUp(timeoutMs: 2000)
 
                 case .error(let errStr):
+                    logUnlock("match_error: \(errStr)")
                     _ = emit(XFEvent(kind: "error", code: "match_error", message: errStr))
                     return emitted
 
-                case .matched(let idx, _):
+                case .matched(let idx, let inliers):
                     // Re-verify ALL 4 gates right before releasing password!
                     let finalConsole = peerValidator.currentConsoleState()
                     guard finalConsole.consoleUid == ctx.uid,
                           let username = finalConsole.username,
                           finalConsole.isScreenLocked else {
+                        logUnlock("matched, but screen no longer locked")
                         _ = emit(XFEvent(kind: "error", code: "not_locked", message: "Screen no longer locked"))
                         return emitted
                     }
@@ -580,12 +639,16 @@ public final class DaemonEngine {
                     let rec = loaded[idx].record
                     switch secretStore.loadValidatedUnlockPassword(username: username) {
                     case .failure(.notConfigured):
+                        logUnlock("matched finger=\(rec.id) inliers=\(inliers), but password_not_set")
                         _ = emit(XFEvent(kind: "error", code: "password_not_set", message: "Unlock password not configured in XFinger"))
                     case .failure(.passwordOutdated):
+                        logUnlock("matched finger=\(rec.id) inliers=\(inliers), but password_outdated")
                         _ = emit(XFEvent(kind: "error", code: "password_outdated", message: "macOS login password changed; update password in XFinger"))
-                    case .failure:
+                    case .failure(let err):
+                        logUnlock("matched finger=\(rec.id) inliers=\(inliers), but keychain_error (\(err))")
                         _ = emit(XFEvent(kind: "error", code: "keychain_error", message: "Failed to read System keychain"))
                     case .success(let verifiedPassword):
+                        logUnlock("matched finger=\(rec.id) inliers=\(inliers) -> releasing unlock_secret")
                         noteScreenUnlocked(uid: ctx.uid)
                         _ = emit(XFEvent(
                             kind: "unlock_secret",

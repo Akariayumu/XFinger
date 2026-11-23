@@ -21,8 +21,8 @@ public protocol UnlockCoordinatorEnvironment: AnyObject {
 }
 
 public final class UnlockCoordinator {
-    private static let maxTransientWakeRetries = 3
-    private static let transientWakeRetryDelay: TimeInterval = 0.2
+    private static let maxTransientWakeRetries = 6
+    private static let transientWakeRetryDelay: TimeInterval = 0.25
 
     private let env: UnlockCoordinatorEnvironment
     private let settings: AppSettings
@@ -101,12 +101,13 @@ public final class UnlockCoordinator {
     public func handleDaemonStreamError(code: String?, message: String? = nil) {
         guard settings.autoUnlockEnabled,
               state != .trippedForCurrentLock,
-              env.isScreenCurrentlyLocked() else {
+              state != .unlocked,
+              state != .disabled else {
             return
         }
 
         switch code {
-        case "sensor_unavailable", "daemon_unreachable", "session_lost", "ipc_error":
+        case "sensor_unavailable", "daemon_unreachable", "session_lost", "ipc_error", "not_locked", "sensor_io":
             guard transientWakeRetries < Self.maxTransientWakeRetries else {
                 onStatusMessage?(message ?? "指纹传感器暂未就绪，请手动输入密码")
                 return
@@ -118,14 +119,19 @@ public final class UnlockCoordinator {
                       self.lockEpoch == epochSnapshot,
                       self.settings.autoUnlockEnabled,
                       self.state != .trippedForCurrentLock,
-                      self.env.isScreenCurrentlyLocked() else {
+                      self.state != .unlocked,
+                      self.state != .disabled else {
+                    return
+                }
+                if self.transientWakeRetries > 2 && !self.env.isScreenCurrentlyLocked() {
+                    self.state = .unlocked
                     return
                 }
                 self.state = .armed
                 self.env.startDaemonUnlockArm()
             }
 
-        case "backed_off", "password_outdated", "password_not_set":
+        case "backed_off", "password_outdated", "password_not_set", "keychain_error":
             state = .trippedForCurrentLock
             env.cancelDaemonUnlockArm()
             if let msg = message, !msg.isEmpty {

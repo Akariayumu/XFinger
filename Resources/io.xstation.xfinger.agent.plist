@@ -16,5 +16,7 @@
     <string>Aqua</string>
     <key>ProcessType</key>
     <string>Interactive</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/io.xstation.xfinger.agent.log</string>
 </dict>
 </plist>

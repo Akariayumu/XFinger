@@ -92,9 +92,12 @@ if [[ -z "$SIGN_IDENTITY" ]]; then
 fi
 
 if [[ "$SIGN_IDENTITY" != "-" && -f "$KEYCHAIN" ]]; then
+    codesign --force --identifier io.xstation.xfingerd --keychain "$KEYCHAIN" --sign "$SIGN_IDENTITY" build/xfingerd
     codesign --force --keychain "$KEYCHAIN" --sign "$SIGN_IDENTITY" "$APP"
 else
+    codesign --force --identifier io.xstation.xfingerd --sign "$SIGN_IDENTITY" build/xfingerd
     codesign --force --sign "$SIGN_IDENTITY" "$APP"
 fi
-codesign -dv "$APP" 2>&1 | head -n 6
-echo "==> Built $APP (signed with: $SIGN_IDENTITY)"
+codesign -dv build/xfingerd 2>&1 | head -n 4 || true
+codesign -dv "$APP" 2>&1 | head -n 6 || true
+echo "==> Built build/xfingerd and $APP (signed with: $SIGN_IDENTITY)"

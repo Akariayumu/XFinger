@@ -2,6 +2,14 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import IOKit
+import IOKit.pwr_mgt
+
+private func logApp(_ message: String) {
+    if let data = "[XFinger] \(message)\n".data(using: .utf8) {
+        FileHandle.standardError.write(data)
+    }
+}
 
 final class LiveUnlockEnvironment: UnlockCoordinatorEnvironment {
     private let client: DaemonClient
@@ -14,11 +22,25 @@ final class LiveUnlockEnvironment: UnlockCoordinatorEnvironment {
     }
 
     func isScreenCurrentlyLocked() -> Bool {
-        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else {
-            return false
+        if let dict = CGSessionCopyCurrentDictionary() as? [String: Any] {
+            if let locked = dict["CGSSessionScreenIsLocked"] as? Bool, locked { return true }
+            if let num = dict["CGSSessionScreenIsLocked"] as? NSNumber, num.boolValue { return true }
         }
-        if let locked = dict["CGSSessionScreenIsLocked"] as? Bool { return locked }
-        if let num = dict["CGSSessionScreenIsLocked"] as? NSNumber { return num.boolValue }
+        let myUid = getuid()
+        let root = IORegistryGetRootEntry(kIOMainPortDefault)
+        if root != IO_OBJECT_NULL {
+            defer { IOObjectRelease(root) }
+            if let prop = IORegistryEntryCreateCFProperty(root, "IOConsoleUsers" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [[String: Any]] {
+                for entry in prop {
+                    let entryUid = (entry["kCGSSessionUserIDKey"] as? NSNumber)?.uint32Value
+                    let onConsole = (entry["kCGSSessionOnConsoleKey"] as? NSNumber)?.boolValue ?? false
+                    if entryUid == myUid && onConsole {
+                        if let locked = entry["CGSSessionScreenIsLocked"] as? Bool { return locked }
+                        if let num = entry["CGSSessionScreenIsLocked"] as? NSNumber { return num.boolValue }
+                    }
+                }
+            }
+        }
         return false
     }
 
@@ -35,7 +57,17 @@ final class LiveUnlockEnvironment: UnlockCoordinatorEnvironment {
         )
     }
 
+    private func declareLocalUserActivity() {
+        var assertionID: IOPMAssertionID = 0
+        _ = IOPMAssertionDeclareUserActivity(
+            "XFinger Fingerprint Unlock" as CFString,
+            kIOPMUserActiveLocal,
+            &assertionID
+        )
+    }
+
     func wakeDisplayAndWait150ms() {
+        declareLocalUserActivity()
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
         p.arguments = ["-u", "-t", "2"]
@@ -44,16 +76,29 @@ final class LiveUnlockEnvironment: UnlockCoordinatorEnvironment {
     }
 
     func injectPassword(_ password: inout String) -> Result<Void, InjectorError> {
-        return injector.typePassword(&password)
+        declareLocalUserActivity()
+        let res = injector.typePassword(&password)
+        switch res {
+        case .success:
+            logApp("injected login keystrokes + Return")
+        case .failure(let err):
+            logApp("password injection failed: \(err)")
+        }
+        return res
     }
 
     func startDaemonUnlockArm() {
         unlockStream?.cancel()
+        logApp("sending unlock_arm to daemon")
         unlockStream = client.startStream(XFRequest(op: "unlock_arm")) { [weak self] evt in
             guard let self = self else { return }
             if evt.kind == "unlock_secret", let secret = evt.password {
+                logApp("received unlock_secret (finger=\(evt.fingerId ?? "?"))")
                 self.coordinator?.handleDaemonUnlockSecret(secret)
+            } else if evt.kind == "retry" {
+                logApp("unlock retry: \(evt.code ?? "?")")
             } else if evt.kind == "error" {
+                logApp("unlock stream error: \(evt.code ?? "?") (\(evt.message ?? ""))")
                 self.coordinator?.handleDaemonStreamError(code: evt.code, message: evt.message)
             }
         }
@@ -179,14 +224,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func onScreenLocked(_ note: Notification) {
+        logApp("com.apple.screenIsLocked -> arming")
         coordinator.handleScreenLocked()
     }
 
     @objc private func onScreenUnlocked(_ note: Notification) {
+        logApp("com.apple.screenIsUnlocked -> disarmed")
         coordinator.handleScreenUnlocked()
     }
 
     @objc private func onSystemDidWake(_ note: Notification) {
+        logApp("NSWorkspace.didWakeNotification")
         coordinator.handleSystemDidWake()
     }
 

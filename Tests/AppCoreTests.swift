@@ -106,6 +106,60 @@ struct AppCoreTests {
         check(badPassword.isEmpty, "input password buffer must be wiped even on failure")
     }
 
+    static func testInjectorPacesReturnKeyForLockScreenSubmission() {
+        let sink = RecordingKeyEventSink()
+        let injector = PasswordInjector(sink: sink)
+        var pw = "a"
+        let res = injector.typePassword(&pw)
+        if case .success = res {
+            // expected
+        } else {
+            check(false, "expected .success(()) for single ASCII character, got \(res)")
+        }
+        check(sink.events.count == 4, "expected 4 key events (char down/up + Return down/up), got \(sink.events.count)")
+        check(sink.events[2].keyCode == 36 && sink.events[2].keyDown == true, "3rd event must be Return keyDown")
+        check(sink.events[3].keyCode == 36 && sink.events[3].keyDown == false, "4th event must be Return keyUp")
+        check(
+            sink.sleepCallsUs.count >= 3 && sink.sleepCallsUs.last! >= 6_000,
+            "expected Return keyDown->keyUp hold delay >= 6ms for SwiftUI LockScreen, got \(sink.sleepCallsUs)"
+        )
+    }
+
+    static func testUnlockCoordinatorRetriesEarlyNotLockedDuringLockTransition() {
+        let env = MockCoordinatorEnvironment()
+        // com.apple.screenIsLocked fires ~170ms BEFORE CGSSessionScreenIsLocked flips to true!
+        env.screenLocked = false
+        let coord = UnlockCoordinator(env: env, settings: makeSettings())
+        coord.handleScreenLocked()
+        check(coord.state == .armed, "expected .armed immediately on com.apple.screenIsLocked")
+        check(env.armRequests == 1, "expected initial unlock_arm sent")
+
+        // Daemon replies not_locked while CGSSessionScreenIsLocked is still lagging false
+        coord.handleDaemonStreamError(code: "not_locked", message: "Screen is not locked")
+        check(
+            env.scheduledAfter.count == 1,
+            "must schedule bounded retry on early not_locked even while CGSSessionScreenIsLocked lags false"
+        )
+
+        // CGSSessionScreenIsLocked flips to true by the time retry fires -> re-arms!
+        env.screenLocked = true
+        let retry1 = env.scheduledAfter.removeFirst().block
+        retry1()
+        check(env.armRequests == 2, "expected retry to re-arm daemon once lock transition settles")
+        check(coord.state == .armed, "expected state to remain .armed")
+
+        // If another transient error schedules a retry, but user unlocks immediately, stale retry must abort
+        coord.handleDaemonStreamError(code: "not_locked")
+        check(env.scheduledAfter.count == 1, "expected second retry scheduled")
+        let staleRetry = env.scheduledAfter.removeFirst().block
+        env.screenLocked = false
+        coord.handleScreenUnlocked()
+        let armsBeforeStale = env.armRequests
+        staleRetry()
+        check(env.armRequests == armsBeforeStale, "unlock must cancel pending lock-transition retry")
+        check(coord.state == .unlocked, "state must be .unlocked after screenIsUnlocked")
+    }
+
     static func makeSettings() -> AppSettings {
         let suite = UserDefaults(suiteName: "io.xstation.xfinger.tests.\(UUID().uuidString)")!
         return AppSettings(defaults: suite)
@@ -255,12 +309,14 @@ struct AppCoreTests {
     static func main() {
         testASCIIKeyMapResolvesPrintablePasswordUnderAnyIME()
         testInjectorAbortsBeforeTypingOnUnmappableCharacter()
+        testInjectorPacesReturnKeyForLockScreenSubmission()
+        testUnlockCoordinatorRetriesEarlyNotLockedDuringLockTransition()
         testUnlockCoordinatorEmitsWillUnlockAndWakesSleepingDisplayBeforeTyping()
         testUnlockCoordinatorTripsCircuitBreakerAfterTwoFailedTypeAttempts()
         testS0ixSystemWakeWhileLockedImmediatelyRearmsDaemon()
         testS0ixWakeTransientSensorUnavailableRetriesBounded()
         testRapidUnlockRelockIgnoresStale1500msTimer()
         testDaemonClientStreamCancelDoesNotDoubleCloseFd()
-        print("All 8 AppCoreTests passed")
+        print("All 10 AppCoreTests passed")
     }
 }

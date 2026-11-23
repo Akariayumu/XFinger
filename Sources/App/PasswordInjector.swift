@@ -192,8 +192,11 @@ public final class PasswordInjector {
         }
 
         // Submit login password with Return (keyCode 36, zero modifiers)
-        guard sink.postKey(keyCode: Self.returnKeyCode, keyDown: true, flags: []),
-              sink.postKey(keyCode: Self.returnKeyCode, keyDown: false, flags: []) else {
+        guard sink.postKey(keyCode: Self.returnKeyCode, keyDown: true, flags: []) else {
+            return .failure(.eventPostFailed)
+        }
+        sink.sleepMicroseconds(8_000)
+        guard sink.postKey(keyCode: Self.returnKeyCode, keyDown: false, flags: []) else {
             return .failure(.eventPostFailed)
         }
         return .success(())

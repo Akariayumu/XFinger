@@ -6,6 +6,7 @@ import Foundation
 final class MockPeerValidator: PeerValidating {
     var consoleState: ConsoleSessionState
     var stubPeer: PeerInfo?
+    var onQueryConsoleState: (() -> ConsoleSessionState)?
 
     init(consoleState: ConsoleSessionState, stubPeer: PeerInfo? = nil) {
         self.consoleState = consoleState
@@ -17,6 +18,9 @@ final class MockPeerValidator: PeerValidating {
     }
 
     func currentConsoleState() -> ConsoleSessionState {
+        if let hook = onQueryConsoleState {
+            consoleState = hook()
+        }
         return consoleState
     }
 }
@@ -151,7 +155,14 @@ struct DaemonCoreTests {
             consoleState: ConsoleSessionState(consoleUid: consoleUid, username: username, isScreenLocked: isLocked)
         )
         let sensor = ScriptedSensorBackend()
-        let engine = DaemonEngine(templateStore: tStore, secretStore: sStore, peerValidator: peerVal, sensor: sensor)
+        let engine = DaemonEngine(
+            templateStore: tStore,
+            secretStore: sStore,
+            peerValidator: peerVal,
+            sensor: sensor,
+            lockTransitionPollUs: 1_000,
+            lockTransitionMaxPolls: 5
+        )
         return (tmp, tStore, sStore, peerVal, sensor, engine)
     }
 
@@ -277,9 +288,11 @@ struct DaemonCoreTests {
         let backend = try SystemKeychainBackend.createTemporaryForTesting(at: kcURL.path, password: "kc-test-password")
         let payload = Data("TestKeychainSecret#99".utf8)
         check(backend.writeSecret(account: "akunai", data: payload) == errSecSuccess, "explicit file keychain write must succeed")
+        let updatedPayload = Data("UpdatedKeychainSecret#100".utf8)
+        check(backend.writeSecret(account: "akunai", data: updatedPayload) == errSecSuccess, "explicit file keychain overwrite must succeed without errSecDuplicateItem")
         switch backend.readSecret(account: "akunai") {
         case .success(let out):
-            check(out == payload, "explicit file keychain roundtrip payload mismatch")
+            check(out == updatedPayload, "explicit file keychain roundtrip payload mismatch")
         case .failure(let st):
             check(false, "explicit file keychain read failed with status \(st.status)")
         }
@@ -503,6 +516,55 @@ struct DaemonCoreTests {
         check(!events.contains(where: { $0.kind == "error" }), "must not emit terminal error on recoverable transient IO error")
     }
 
+    static func testUnlockArmWaitsForDelayedConsoleLockTransition() throws {
+        let (tmp, _, _, peerVal, sensor, engine) = try makeFixture(isLocked: false)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        // Simulate macOS Sequoia loginwindow posting com.apple.screenIsLocked ~170ms before
+        // LockScreen sets _SLSSessionIDSetScreenLockWindowID / IOConsoleUsers["CGSSessionScreenIsLocked"]:
+        // first 3 queries return isScreenLocked == false, then flip to true!
+        var queries = 0
+        peerVal.onQueryConsoleState = {
+            queries += 1
+            let locked = (queries >= 4)
+            if !locked {
+                check(sensor.openCount == 0, "sensor must NEVER open before console screen lock is confirmed")
+            }
+            return ConsoleSessionState(consoleUid: 501, username: "akunai", isScreenLocked: locked)
+        }
+
+        sensor.scriptedCaptures = [.captured(Data(repeating: 0xAA, count: 64 * 80))]
+        sensor.scriptedIdentifies = [.matched(index: 0, inliers: 18)]
+
+        let peer = PeerInfo(uid: 501, pid: 1234, executablePath: "/Applications/XFinger.app/Contents/MacOS/XFinger", isAuthorizedClient: true)
+        let events = engine.runUnlockArmSession(peer: peer, isCancelled: { false })
+        check(
+            events.contains(where: { $0.kind == "unlock_secret" && $0.password == "Correct#Pass9" }),
+            "unlock_arm must wait across lock-transition lag and succeed once console reports locked, got \(events)"
+        )
+        check(sensor.openCount == 1, "expected sensor opened once after lock settled, got \(sensor.openCount)")
+    }
+
+    static func testUnlockArmRecoversTransientIoErrorWithoutCountingMiss() throws {
+        let (tmp, _, _, _, sensor, engine) = try makeFixture(isLocked: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        sensor.scriptedCaptures = [
+            .ioError("hardware/IO error"),
+            .captured(Data(repeating: 0xCC, count: 64 * 80)),
+        ]
+        sensor.scriptedIdentifies = [.matched(index: 0, inliers: 16)]
+
+        let peer = PeerInfo(uid: 501, pid: 1234, executablePath: "/Applications/XFinger.app/Contents/MacOS/XFinger", isAuthorizedClient: true)
+        let events = engine.runUnlockArmSession(peer: peer, isCancelled: { false })
+        check(
+            events.contains(where: { $0.kind == "unlock_secret" && $0.password == "Correct#Pass9" }),
+            "transient sensor IO error during unlock_arm must reopen session and succeed, got \(events)"
+        )
+        check(sensor.openCount == 2, "expected initial open + 1 recovery reopen, got \(sensor.openCount)")
+        check(engine.missCount(for: 501) == 0, "transient IO error must NOT count as finger miss")
+    }
+
     static func main() {
         do {
             try testFourGateUnlockRejectsWhenScreenUnlocked()
@@ -517,7 +579,9 @@ struct DaemonCoreTests {
             try testSystemPeerValidatorLivePidAndRequirementPinning()
             try testEnrollSessionEmitsPostLiftReadyPromptBetweenTouches()
             try testEnrollSessionRecoversTransientIoErrorWithoutLosingProgress()
-            print("All 12 DaemonCoreTests passed")
+            try testUnlockArmWaitsForDelayedConsoleLockTransition()
+            try testUnlockArmRecoversTransientIoErrorWithoutCountingMiss()
+            print("All 14 DaemonCoreTests passed")
         } catch {
             FileHandle.standardError.write("Unexpected error in DaemonCoreTests: \(error)\n".data(using: .utf8)!)
             exit(1)
