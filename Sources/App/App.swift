@@ -77,6 +77,18 @@ final class LiveUnlockEnvironment: UnlockCoordinatorEnvironment {
 
     func injectPassword(_ password: inout String) -> Result<Void, InjectorError> {
         declareLocalUserActivity()
+        // Wake & focus macOS Sequoia LockScreen SecureTextField with a benign Shift tap
+        // (types zero characters if already focused, prevents first password char being swallowed)
+        if let src = CGEventSource(stateID: .privateState),
+           let down = CGEvent(keyboardEventSource: src, virtualKey: 56, keyDown: true),
+           let up = CGEvent(keyboardEventSource: src, virtualKey: 56, keyDown: false) {
+            down.flags = .maskShift
+            down.post(tap: .cghidEventTap)
+            usleep(6_000)
+            up.flags = []
+            up.post(tap: .cghidEventTap)
+        }
+        usleep(85_000)
         let res = injector.typePassword(&password)
         switch res {
         case .success:

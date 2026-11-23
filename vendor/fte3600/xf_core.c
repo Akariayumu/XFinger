@@ -897,8 +897,9 @@ static int map_auth_error(const GError *err) {
         case FTE3600_AUTH_INCOMPLETE:
             return XF_ERR_ARGS;
         case FTE3600_AUTH_LOW_QUALITY:
-        case FTE3600_AUTH_INCONSISTENT:
             return XF_ERR_LOW_QUALITY;
+        case FTE3600_AUTH_INCONSISTENT:
+            return XF_ERR_TOO_FAR;
         case FTE3600_AUTH_DUPLICATE:
             return XF_ERR_DUPLICATE;
         case FTE3600_AUTH_CANCELLED:
@@ -1230,6 +1231,7 @@ const char *xf_core_error_string(int err) {
         case XF_ERR_LOW_QUALITY:  return "low quality or partial touch";
         case XF_ERR_DUPLICATE:    return "duplicate touch sample";
         case XF_ERR_NO_MATCH:     return "fingerprint did not match";
+        case XF_ERR_TOO_FAR:      return "finger shifted too far from enrolled region";
         case XF_ERR_INTERNAL:
         default:                  return "internal error";
     }

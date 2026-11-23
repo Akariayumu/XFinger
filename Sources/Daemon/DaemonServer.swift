@@ -82,6 +82,7 @@ public protocol SensorOperating: AnyObject {
     func recaptureInContact(settleMs: UInt32) -> SensorCaptureResult
     func waitFingerUp(timeoutMs: UInt32) -> Bool
     func identify(pixels: Data, chip: SensorChipSummary, templates: [Data]) -> SensorIdentifyResult
+    func lastProbeFeatures() -> UInt32
     func lastMatchSummary() -> String
     func beginEnrollment(chip: SensorChipSummary) -> SensorEnrollHandle?
     func closeSession()
@@ -90,6 +91,10 @@ public protocol SensorOperating: AnyObject {
 public extension SensorOperating {
     func recaptureInContact(settleMs: UInt32) -> SensorCaptureResult {
         return .timeout
+    }
+
+    func lastProbeFeatures() -> UInt32 {
+        return 160
     }
 
     func lastMatchSummary() -> String {
@@ -140,12 +145,15 @@ private final class LibFte3600EnrollHandle: SensorEnrollHandle {
         if rc == XF_ERR_DUPLICATE.rawValue {
             return .retry(reason: "duplicate", completed: Int(completed))
         }
+        if rc == XF_ERR_TOO_FAR.rawValue {
+            return .retry(reason: "too_far", completed: Int(completed))
+        }
         return .failed(String(cString: xf_core_error_string(rc)))
     }
 
     func finish() -> Result<Data, SensorBackendError> {
         guard let p = ptr else { return .failure(.internalError) }
-        var buf = Data(count: 180000)
+        var buf = Data(count: 240000)
         var outLen: Int = 0
         let rc = buf.withUnsafeMutableBytes { rawBuf -> Int32 in
             guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
@@ -277,6 +285,10 @@ public final class LibFte3600SensorBackend: SensorOperating {
         return xf_core_wait_finger_up(s, timeoutMs) == XF_OK.rawValue
     }
 
+    public func lastProbeFeatures() -> UInt32 {
+        return lastStats.probe_features
+    }
+
     public func lastMatchSummary() -> String {
         return "feat=\(lastStats.probe_features) mut=\(lastStats.best_mutual) inl=\(lastStats.best_inliers)"
     }
@@ -292,7 +304,7 @@ public final class LibFte3600SensorBackend: SensorOperating {
         )
         var matchedIdx: Int32 = -1
         var stats = xf_identify_stats_t()
-        var learnedBuf = Data(count: 180000)
+        var learnedBuf = Data(count: 240000)
         var learnedLen: Int = 0
 
         let nsDatas = templates.map { $0 as NSData }
@@ -549,16 +561,18 @@ public final class DaemonEngine {
         chip: SensorChipSummary,
         templates: [Data],
         isCancelled: () -> Bool
-    ) -> (result: SensorIdentifyResult, framesTried: Int) {
+    ) -> (result: SensorIdentifyResult, framesTried: Int, summary: String) {
         let first = sensor.identify(pixels: initialPixels, chip: chip, templates: templates)
+        var bestFeatures = sensor.lastProbeFeatures()
+        var bestSummary = sensor.lastMatchSummary()
         switch first {
         case .matched, .error:
-            return (first, 1)
+            return (first, 1, bestSummary)
         case .noMatch, .lowQuality:
             break
         }
 
-        var sawValidQuality = (first == .noMatch)
+        var sawValidQuality = (first == .noMatch && bestFeatures >= 55)
         var framesTried = 1
         for _ in 2...3 {
             if isCancelled() { break }
@@ -568,16 +582,24 @@ public final class DaemonEngine {
             defer { extraPixels.resetBytes(in: 0..<extraPixels.count) }
             framesTried += 1
             let nextRes = sensor.identify(pixels: extraPixels, chip: chip, templates: templates)
+            let feat = sensor.lastProbeFeatures()
+            let sum = sensor.lastMatchSummary()
+            if feat >= bestFeatures {
+                bestFeatures = feat
+                bestSummary = sum
+            }
             switch nextRes {
             case .matched, .error:
-                return (nextRes, framesTried)
+                return (nextRes, framesTried, sum)
             case .noMatch:
-                sawValidQuality = true
+                if feat >= 55 {
+                    sawValidQuality = true
+                }
             case .lowQuality:
                 break
             }
         }
-        return (sawValidQuality ? .noMatch : .lowQuality, framesTried)
+        return (sawValidQuality ? .noMatch : .lowQuality, framesTried, bestSummary)
     }
 
     public func runUnlockArmSession(
@@ -694,13 +716,12 @@ public final class DaemonEngine {
                 defer {
                     pixels.resetBytes(in: 0..<pixels.count)
                 }
-                let (idResult, burstFrames) = matchTouchBurst(
+                let (idResult, burstFrames, statsStr) = matchTouchBurst(
                     initialPixels: pixels,
                     chip: chip,
                     templates: tmplDatas,
                     isCancelled: isCancelled
                 )
-                let statsStr = sensor.lastMatchSummary()
                 switch idResult {
                 case .lowQuality:
                     logUnlock("low_quality touch (frames=\(burstFrames) \(statsStr))")
@@ -873,7 +894,13 @@ public final class DaemonEngine {
                 consecutiveIoRecoveries = 0
                 let capMs = Double(DispatchTime.now().uptimeNanoseconds - tCap0) / 1_000_000.0
                 defer { pixels.resetBytes(in: 0..<pixels.count) }
-                switch handle.addSample(pixels: pixels) {
+                var stepOutcome = handle.addSample(pixels: pixels)
+                if case .retry(let r0, _) = stepOutcome, r0 == "low_quality", !isCancelled(),
+                   case .captured(var settledPixels) = sensor.recaptureInContact(settleMs: 45) {
+                    defer { settledPixels.resetBytes(in: 0..<settledPixels.count) }
+                    stepOutcome = handle.addSample(pixels: settledPixels)
+                }
+                switch stepOutcome {
                 case .accepted(let count):
                     completed = count
                     if completed >= total {
@@ -902,9 +929,9 @@ public final class DaemonEngine {
                         if isCancelled() { return }
                         let stagePrompt: String
                         if completed < centerCount {
-                            stagePrompt = "请保持平时解锁握持姿势，原位附近再次轻触电源键（第 \(completed + 1)/\(total) 次）"
+                            stagePrompt = "请贴近常用中心向旁微移约 1 毫米，轻触电源键（第 \(completed + 1)/\(total) 次）"
                         } else if completed == centerCount {
-                            stagePrompt = "中心区域已就绪！接下来请将手指微移 1~2 毫米，轻触电源键（第 \(completed + 1)/\(total) 次）"
+                            stagePrompt = "中心区域已拼合！接下来请微移 1~2 毫米录入周边边缘（第 \(completed + 1)/\(total) 次）"
                         } else {
                             stagePrompt = "请换一个相邻边缘角度（微移 1~2 毫米），轻触电源键（第 \(completed + 1)/\(total) 次）"
                         }
@@ -919,9 +946,19 @@ public final class DaemonEngine {
                     }
                 case .retry(let reason, let count):
                     completed = count
-                    let liftNotice = (reason == "duplicate")
-                        ? "与已采样本重叠过多 — 请先抬起手指"
-                        : "接触面积不足或图像模糊 — 请先抬起手指"
+                    let liftNotice: String
+                    let nextPrompt: String
+                    switch reason {
+                    case "duplicate":
+                        liftNotice = "与已录位置太重合 — 请先抬起手指"
+                        nextPrompt = "请向周围微移 1~2 毫米（不要按完全同一位置），轻触电源键（第 \(completed + 1)/\(total) 次）"
+                    case "too_far":
+                        liftNotice = "移动跨度偏大 — 请先抬起手指"
+                        nextPrompt = "请贴近刚才的位置微移 1~2 毫米，轻触电源键（第 \(completed + 1)/\(total) 次）"
+                    default:
+                        liftNotice = "接触面积偏小 — 请先抬起手指"
+                        nextPrompt = "请让指腹完整贴合电源键表面，再次轻触电源键（第 \(completed + 1)/\(total) 次）"
+                    }
                     if !onEvent(XFEvent(kind: "retry", stage: completed, totalStages: total, code: reason, message: liftNotice)) {
                         return
                     }
@@ -930,9 +967,6 @@ public final class DaemonEngine {
                     let upMs = Double(DispatchTime.now().uptimeNanoseconds - tUp0) / 1_000_000.0
                     logEnroll("retry(\(reason)) at stage \(completed)/\(total) (wait+cap=\(String(format: "%.1f", capMs)) ms, lift=\(String(format: "%.1f", upMs)) ms, ok=\(lifted))")
                     if isCancelled() { return }
-                    let nextPrompt = (reason == "duplicate")
-                        ? "请换一个手指位置，再次轻触电源键（第 \(completed + 1)/\(total) 次）"
-                        : "请让指腹贴合电源键表面，再次轻触电源键（第 \(completed + 1)/\(total) 次）"
                     if !onEvent(XFEvent(kind: "enroll_progress", stage: completed, totalStages: total, message: nextPrompt)) {
                         return
                     }
@@ -984,11 +1018,11 @@ public final class DaemonEngine {
         setCachedChipSummary(chip)
         defer { sensor.closeSession() }
 
-        let datas = loaded.map { $0.data }
+        var datas = loaded.map { $0.data }
         while !isCancelled() {
-            switch sensor.waitAndCapture(timeoutMs: 10000) {
+            switch sensor.waitAndCapture(timeoutMs: 15000) {
             case .timeout:
-                _ = onEvent(XFEvent(kind: "error", code: "timeout", message: "10 秒内未检测到触碰"))
+                _ = onEvent(XFEvent(kind: "error", code: "timeout", message: "15 秒内未检测到触碰，测试已结束"))
                 return
             case .cancelled, .sessionLost:
                 return
@@ -997,35 +1031,47 @@ public final class DaemonEngine {
                 return
             case .captured(var pixels):
                 defer { pixels.resetBytes(in: 0..<pixels.count) }
-                let (verifyRes, burstFrames) = matchTouchBurst(
+                let (verifyRes, burstFrames, statsStr) = matchTouchBurst(
                     initialPixels: pixels,
                     chip: chip,
                     templates: datas,
                     isCancelled: isCancelled
                 )
-                let statsStr = sensor.lastMatchSummary()
                 switch verifyRes {
-                case .matched(let idx, _, let learnedTemplate):
+                case .matched(let idx, let inliers, let learnedTemplate):
                     let rec = loaded[idx].record
+                    var learnNote = ""
                     if let enriched = learnedTemplate {
+                        datas[idx] = enriched
                         _ = try? templateStore.saveFinger(uid: ctx.uid, fingerId: rec.id, label: rec.label, templateData: enriched)
+                        learnNote = "，已自动学习新角度"
                     }
-                    logUnlock("verify_test matched finger=\(rec.id) frame=\(burstFrames) \(statsStr)")
-                    _ = onEvent(XFEvent(kind: "matched", fingerId: rec.id, label: rec.label, message: "识别成功：\(rec.label)"))
-                    return
+                    logUnlock("verify_test matched finger=\(rec.id) frame=\(burstFrames) \(statsStr)\(learnNote.isEmpty ? "" : " [learned]")")
+                    if !onEvent(XFEvent(
+                        kind: "matched",
+                        fingerId: rec.id,
+                        label: rec.label,
+                        message: "✓ 识别成功：\(rec.label)（匹配点 \(inliers)\(learnNote)）— 可继续连续轻触测试，或点「取消当前操作」结束"
+                    )) {
+                        return
+                    }
+                    _ = sensor.waitFingerUp(timeoutMs: 3000)
                 case .noMatch:
                     logUnlock("verify_test no_match frames=\(burstFrames) \(statsStr)")
-                    _ = onEvent(XFEvent(kind: "retry", code: "no_match", message: "未匹配到已录入的指纹"))
-                    return
+                    if !onEvent(XFEvent(
+                        kind: "retry",
+                        code: "no_match",
+                        message: "未命中已录区域 — 可靠近中心微调角度继续轻触测试（自动扩展学习）"
+                    )) {
+                        return
+                    }
+                    _ = sensor.waitFingerUp(timeoutMs: 3000)
                 case .lowQuality:
-                    if !onEvent(XFEvent(kind: "retry", code: "low_quality", message: "接触面积不足，请抬起手指后再次轻触")) {
+                    logUnlock("verify_test low_quality frames=\(burstFrames) \(statsStr)")
+                    if !onEvent(XFEvent(kind: "retry", code: "low_quality", message: "接触面积偏小 — 请让指腹贴合电源键再次轻触测试")) {
                         return
                     }
-                    _ = sensor.waitFingerUp(timeoutMs: 2000)
-                    if isCancelled() { return }
-                    if !onEvent(XFEvent(kind: "retry", code: "low_quality", message: "请再次轻触电源键测试识别…")) {
-                        return
-                    }
+                    _ = sensor.waitFingerUp(timeoutMs: 2500)
                 case .error(let msg):
                     _ = onEvent(XFEvent(kind: "error", code: "match_error", message: msg))
                     return

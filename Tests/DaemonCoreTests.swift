@@ -586,6 +586,37 @@ struct DaemonCoreTests {
         check(engine.missCount(for: 501) == 0, "transient IO error must NOT count as finger miss")
     }
 
+    static func testEnrollSessionAutoRecapturesInitialLightTouchAndHandlesTooFar() throws {
+        let (tmp, _, _, _, sensor, engine) = try makeFixture(isLocked: false)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let total = XFingerConstants.enrollStages
+        let frame = Data(repeating: 0x99, count: 64 * 80)
+        sensor.scriptedCaptures = Array(repeating: .captured(frame), count: total + 1)
+        sensor.scriptedRecaptures = [.captured(frame)]
+        var steps: [SensorEnrollStepResult] = [
+            .retry(reason: "low_quality", completed: 0),
+            .accepted(completed: 1),
+            .retry(reason: "too_far", completed: 1),
+        ]
+        for s in 2...total {
+            steps.append(.accepted(completed: s))
+        }
+        sensor.enrollHandle = ScriptedEnrollHandle(steps: steps)
+
+        let peer = PeerInfo(uid: 501, pid: 1234, executablePath: "/Applications/XFinger.app/Contents/MacOS/XFinger", isAuthorizedClient: true)
+        let req = XFRequest(op: "enroll_start", label: "右手拇指", password: "Correct#Pass9")
+        var events: [XFEvent] = []
+        engine.runEnrollSession(request: req, peer: peer, isCancelled: { false }) { evt in
+            events.append(evt)
+            return true
+        }
+
+        check(events.last?.kind == "ok", "expected enrollment completion")
+        check(!events.contains(where: { $0.code == "low_quality" }), "in-contact recapture should absorb initial light touch without prompting lift")
+        check(events.contains(where: { $0.code == "too_far" }), "expected too_far guidance event on large jump")
+    }
+
     static func main() {
         do {
             try testFourGateUnlockRejectsWhenScreenUnlocked()
@@ -603,7 +634,8 @@ struct DaemonCoreTests {
             try testUnlockArmWaitsForDelayedConsoleLockTransition()
             try testUnlockArmRecoversTransientIoErrorWithoutCountingMiss()
             try testUnlockArmInContactBurstMatchesSecondFrameAndPersistsLearnedTemplate()
-            print("All 15 DaemonCoreTests passed")
+            try testEnrollSessionAutoRecapturesInitialLightTouchAndHandlesTooFar()
+            print("All 16 DaemonCoreTests passed")
         } catch {
             FileHandle.standardError.write("Unexpected error in DaemonCoreTests: \(error)\n".data(using: .utf8)!)
             exit(1)

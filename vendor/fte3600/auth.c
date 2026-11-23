@@ -40,6 +40,8 @@ struct _Fte3600AuthEnrollment
   Fte3600AuthTemplate print;
   guint               target_samples;
   guint               count;
+  gboolean            smart_spatial_coverage;
+  guint               unanchored_retries;
   guint8              digests[FTE3600_AUTH_MAX_SAMPLES][DIGEST_SIZE];
 };
 struct _Fte3600AuthProbe
@@ -244,6 +246,7 @@ fte3600_auth_enrollment_new_with_target (const Fte3600AuthIdentity *identity,
   Fte3600AuthEnrollment *enrollment = g_new0 (Fte3600AuthEnrollment, 1);
   enrollment->print.identity = *identity;
   enrollment->target_samples = target_samples;
+  enrollment->smart_spatial_coverage = (target_samples > FTE3600_AUTH_ENROLL_SAMPLES);
   return enrollment;
 }
 
@@ -413,6 +416,59 @@ fte3600_auth_enrollment_add_full (Fte3600AuthEnrollment *enrollment, const guint
     if (memcmp (digest, enrollment->digests[i], DIGEST_SIZE) == 0 ||
         same_features (&sample, &enrollment->print.samples[i]))
       return fail (error, FTE3600_AUTH_DUPLICATE, "Capture repeats an accepted enrollment sample");
+
+  const Fte3600MatchProfile *enroll_profile = profile_for (&enrollment->print.identity);
+  if (enrollment->smart_spatial_coverage && coverage_enrollment (enroll_profile))
+    {
+      Fte3600BriskMatchResult self_ev = {0};
+      const Fte3600BriskStatus self_st =
+        fpi_fte3600_brisk_match_for_profile (enroll_profile, &sample, &sample, &self_ev);
+      if (self_st != FPI_BRISK_OK || self_ev.query_min_variance < 70.0 || self_ev.query_max_variance < 115.0)
+        return fail (error, FTE3600_AUTH_LOW_QUALITY, "Capture covers too little of the sensor surface");
+
+      if (enrollment->count > 0)
+        {
+          const gdouble cx = (enroll_profile->width - 1u) * 0.5;
+          const gdouble cy = (enroll_profile->height - 1u) * 0.5;
+          gboolean connected = FALSE;
+          for (guint i = 0; i < enrollment->count; i++)
+            {
+              if (cancelled (cancel, cancel_data, error))
+                return FALSE;
+              Fte3600BriskMatchResult ev = {0};
+              const Fte3600BriskStatus st =
+                fpi_fte3600_brisk_match_for_profile (enroll_profile, &sample, &enrollment->print.samples[i], &ev);
+              if (st == FPI_BRISK_OK && ev.authentication_accepted)
+                {
+                  const gdouble rx = cos (ev.angle) * cx - sin (ev.angle) * cy + ev.translate_x;
+                  const gdouble ry = sin (ev.angle) * cx + cos (ev.angle) * cy + ev.translate_y;
+                  const gdouble dx = rx - cx;
+                  const gdouble dy = ry - cy;
+                  if (dx * dx + dy * dy < 72.25 && fabs (ev.angle) < 0.175)
+                    return fail (error, FTE3600_AUTH_DUPLICATE, "Capture overlaps too closely with an accepted sample");
+                  connected = TRUE;
+                }
+              else if ((st == FPI_BRISK_OK && ev.inliers >= 4) || ev.mutual_matches >= 6)
+                {
+                  connected = TRUE;
+                }
+            }
+          if (!connected)
+            {
+              if (enrollment->unanchored_retries == 0)
+                {
+                  enrollment->unanchored_retries = 1;
+                  return fail (error, FTE3600_AUTH_INCONSISTENT, "Capture shifted too far from existing map");
+                }
+              enrollment->unanchored_retries = 0;
+            }
+          else
+            {
+              enrollment->unanchored_retries = 0;
+            }
+        }
+    }
+
   gboolean accepted;
   ClosestComparison closest;
   if (!consistent (&enrollment->print, &sample, enrollment->count, &accepted, &closest,
@@ -521,6 +577,93 @@ better (const Fte3600AuthMatch *candidate, const Fte3600AuthMatch *current)
            (candidate->mean_hamming == current->mean_hamming && candidate->rms_error < current->rms_error)));
 }
 
+static gfloat
+wrap_orientation_f32 (gdouble rad)
+{
+  const gdouble two_pi = 6.28318530717958647692;
+  const gdouble pi = 3.14159265358979323846;
+
+  while (rad > pi)
+    rad -= two_pi;
+  while (rad < -pi)
+    rad += two_pi;
+  gfloat out = (gfloat) rad;
+  if (out > FPI_BRISK_ORIENTATION_LIMIT)
+    out = FPI_BRISK_ORIENTATION_LIMIT;
+  if (out < -FPI_BRISK_ORIENTATION_LIMIT)
+    out = -FPI_BRISK_ORIENTATION_LIMIT;
+  return out;
+}
+
+static gboolean
+build_anchor_mosaic (const Fte3600MatchProfile *profile,
+                     const Fte3600AuthTemplate *print,
+                     guint                      anchor,
+                     Fte3600BriskFeatureSet    *mosaic)
+{
+  memset (mosaic, 0, sizeof (*mosaic));
+  mosaic->extractor_schema_version = FPI_BRISK_EXTRACTOR_SCHEMA_VERSION;
+  const Fte3600BriskFeatureSet *root = &print->samples[anchor];
+  const guint root_keep = root->n_features < 72u ? root->n_features : 72u;
+  const gfloat off_x = (gfloat) profile->width;
+  const gfloat off_y = (gfloat) profile->height;
+  const gfloat max_x = (gfloat) (3u * profile->width) - 2.0f;
+  const gfloat max_y = (gfloat) (3u * profile->height) - 2.0f;
+
+  for (guint j = 0; j < root_keep; j++)
+    {
+      Fte3600BriskFeature f = root->features[j];
+      f.x += off_x;
+      f.y += off_y;
+      mosaic->features[mosaic->n_features++] = f;
+    }
+
+  guint added_neighbors = 0;
+  for (guint b = 0; b < print->sample_count && mosaic->n_features < FPI_BRISK_MAX_FEATURES; b++)
+    {
+      if (b == anchor)
+        continue;
+      Fte3600BriskMatchResult ab = {0};
+      const Fte3600BriskStatus st =
+        fpi_fte3600_brisk_match_for_profile (profile, &print->samples[b], root, &ab);
+      if (st != FPI_BRISK_OK || !ab.authentication_accepted)
+        continue;
+      added_neighbors++;
+      const gdouble ca = cos (ab.angle);
+      const gdouble sa = sin (ab.angle);
+      const Fte3600BriskFeatureSet *nb = &print->samples[b];
+      for (guint j = 0; j < nb->n_features && mosaic->n_features < FPI_BRISK_MAX_FEATURES; j++)
+        {
+          const Fte3600BriskFeature *src = &nb->features[j];
+          const gfloat mx = (gfloat) (off_x + ca * src->x - sa * src->y + ab.translate_x);
+          const gfloat my = (gfloat) (off_y + sa * src->x + ca * src->y + ab.translate_y);
+          if (mx < 1.0f || mx > max_x || my < 1.0f || my > max_y)
+            continue;
+          gboolean near_existing = FALSE;
+          for (guint k = 0; k < mosaic->n_features; k++)
+            {
+              const gfloat dx = mx - mosaic->features[k].x;
+              const gfloat dy = my - mosaic->features[k].y;
+              if (dx * dx + dy * dy < 4.0f)
+                {
+                  near_existing = TRUE;
+                  break;
+                }
+            }
+          if (near_existing)
+            continue;
+          Fte3600BriskFeature mf = *src;
+          mf.x = mx;
+          mf.y = my;
+          mf.orientation = wrap_orientation_f32 ((gdouble) src->orientation + ab.angle);
+          mosaic->features[mosaic->n_features++] = mf;
+        }
+    }
+
+  return added_neighbors > 0 && mosaic->n_features > root_keep &&
+         fpi_fte3600_brisk_validate_mosaic_feature_set_for_profile (profile, mosaic, NULL);
+}
+
 gboolean
 fte3600_auth_match_full (const Fte3600AuthProbe *probe, const Fte3600AuthTemplate *print,
                          Fte3600AuthMatch *result, Fte3600AuthCancelFunc cancel,
@@ -535,6 +678,7 @@ fte3600_auth_match_full (const Fte3600AuthProbe *probe, const Fte3600AuthTemplat
   const Fte3600MatchProfile *profile = profile_for (&probe->identity);
   Fte3600AuthMatch best = {0};
   guint mutual = 0;
+  guint per_mutual[FTE3600_AUTH_MAX_SAMPLES] = {0};
   for (guint i = 0; i < print->sample_count; i++)
     {
       if (cancelled (cancel, cancel_data, error))
@@ -544,6 +688,7 @@ fte3600_auth_match_full (const Fte3600AuthProbe *probe, const Fte3600AuthTemplat
         fpi_fte3600_brisk_match_for_profile (profile, &probe->features, &print->samples[i], &evidence);
       if (cancelled (cancel, cancel_data, error))
         return FALSE;
+      per_mutual[i] = evidence.mutual_matches;
       /* The matcher reports correspondences before it rejects for consensus. */
       if (evidence.mutual_matches > mutual)
         mutual = evidence.mutual_matches;
@@ -556,6 +701,51 @@ fte3600_auth_match_full (const Fte3600AuthProbe *probe, const Fte3600AuthTemplat
       if (better (&candidate, &best))
         best = candidate;
     }
+
+  /* Seam fallback: when a touch straddles two overlapping enrolled tiles so no
+   * single 64x80 sample hit 5 inliers alone, evaluate stitched 3x3 mosaics
+   * anchored at the top-overlap samples under the exact same strict policy. */
+  if (!best.matched && print->sample_count >= 2 && mutual >= 3)
+    {
+      gboolean tried[FTE3600_AUTH_MAX_SAMPLES] = {FALSE};
+      for (guint pass = 0; pass < 2 && !best.matched; pass++)
+        {
+          guint best_anchor = print->sample_count;
+          guint best_m = 1;
+          for (guint i = 0; i < print->sample_count; i++)
+            {
+              if (!tried[i] && per_mutual[i] > best_m)
+                {
+                  best_m = per_mutual[i];
+                  best_anchor = i;
+                }
+            }
+          if (best_anchor >= print->sample_count)
+            break;
+          tried[best_anchor] = TRUE;
+          if (cancelled (cancel, cancel_data, error))
+            return FALSE;
+          Fte3600BriskFeatureSet mosaic;
+          if (!build_anchor_mosaic (profile, print, best_anchor, &mosaic))
+            continue;
+          Fte3600BriskMatchResult evidence = {0};
+          const Fte3600BriskStatus st =
+            fpi_fte3600_brisk_match_mosaic_for_profile (profile, &probe->features, &mosaic, &evidence);
+          if (cancelled (cancel, cancel_data, error))
+            return FALSE;
+          if (evidence.mutual_matches > mutual)
+            mutual = evidence.mutual_matches;
+          if (st != FPI_BRISK_OK)
+            continue;
+          Fte3600AuthMatch candidate = { .matched = evidence.authentication_accepted,
+                                         .inliers = evidence.inliers,
+                                         .mean_hamming = evidence.mean_hamming,
+                                         .rms_error = evidence.rms_error };
+          if (better (&candidate, &best))
+            best = candidate;
+        }
+    }
+
   best.mutual_matches = mutual;
   best.uninformative = !best.matched && coverage_enrollment (profile) &&
                        mutual < FTE3600_AUTH_OVERLAP_MUTUAL;

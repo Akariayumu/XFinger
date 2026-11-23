@@ -715,10 +715,10 @@ static void test_enroll_12_stages_and_adaptive_template_learning(void) {
     assert(xf_core_enroll_begin_stages(&info, 12, &enroll) == XF_OK);
     assert(enroll != NULL);
 
-    /* 6 habitual-grip center touches + 6 surrounding halo touches */
+    /* Connected 12-tile lattice around habitual grip center (step >= 11 px = 0.55 mm) */
     static const int offsets[12][2] = {
-        {0, 0}, {3, -2}, {-3, 2}, {2, 4}, {-4, -3}, {5, 1},
-        {14, 0}, {-14, 0}, {0, 16}, {0, -16}, {12, 14}, {-12, -14}
+        {0, 0}, {11, 0}, {-11, 0}, {0, 12}, {0, -12}, {11, 12},
+        {-11, 12}, {11, -12}, {-11, -12}, {22, 0}, {-22, 0}, {0, 24}
     };
     for (uint32_t stage = 0; stage < 12; ++stage) {
         uint32_t completed = 0;
@@ -735,30 +735,30 @@ static void test_enroll_12_stages_and_adaptive_template_learning(void) {
     assert(xf_core_enroll_finish(enroll, tmpl, 180000, &tmpl_len) == XF_OK);
     xf_core_enroll_free(enroll);
 
-    /* Far-shifted probe (+60, 0) initially misses (+60 is 46 px past rightmost +14 sample) */
+    /* Far-shifted probe (+68, 0) initially misses (+68 is 46 px past rightmost +22 sample) */
     const uint8_t *templates[1] = {tmpl};
     size_t tmpl_lens[1] = {tmpl_len};
     int matched_idx = -1;
     xf_identify_stats_t stats = {0};
     size_t learned_len = 0;
-    generate_wide_fingertip_view(img, info.width, info.height, TEST_SEED_PRIMARY, 60.0, 0.0);
+    generate_wide_fingertip_view(img, info.width, info.height, TEST_SEED_PRIMARY, 68.0, 0.0);
     assert(xf_core_identify_and_learn(&info, img, img_len, templates, tmpl_lens, 1,
                                       &matched_idx, &stats, learned_tmpl, 180000, &learned_len) == XF_ERR_NO_MATCH);
     assert(learned_len == 0);
 
-    /* Bridge touch at (+36, 0) matches (+14, 0) with moderate inliers -> adaptively learned! */
-    generate_wide_fingertip_view(img, info.width, info.height, TEST_SEED_PRIMARY, 36.0, 0.0);
+    /* Bridge touch at (+44, 0) matches (+22, 0) -> adaptively learned! */
+    generate_wide_fingertip_view(img, info.width, info.height, TEST_SEED_PRIMARY, 44.0, 0.0);
     assert(xf_core_identify_and_learn(&info, img, img_len, templates, tmpl_lens, 1,
                                       &matched_idx, &stats, learned_tmpl, 180000, &learned_len) == XF_OK);
     assert(matched_idx == 0);
     assert(stats.probe_features > 50u && stats.best_inliers >= 6u);
     assert(learned_len > tmpl_len);
 
-    /* Now far-shifted probe (+60, 0) matches the newly learned (+36, 0) slot! */
+    /* Now far-shifted probe (+68, 0) matches the newly learned (+44, 0) slot! */
     templates[0] = learned_tmpl;
     tmpl_lens[0] = learned_len;
     size_t learned_len2 = 0;
-    generate_wide_fingertip_view(img, info.width, info.height, TEST_SEED_PRIMARY, 60.0, 0.0);
+    generate_wide_fingertip_view(img, info.width, info.height, TEST_SEED_PRIMARY, 68.0, 0.0);
     assert(xf_core_identify_and_learn(&info, img, img_len, templates, tmpl_lens, 1,
                                       &matched_idx, &stats, tmpl, 180000, &learned_len2) == XF_OK);
     assert(matched_idx == 0);
@@ -774,6 +774,46 @@ static void test_enroll_12_stages_and_adaptive_template_learning(void) {
     free(img);
 }
 
+static void test_smart_enrollment_rejects_near_duplicate_and_forgives_intentional_jump(void) {
+    const xf_sensor_info_t info = {
+        .backend_model = 0x9369,
+        .chip_id = 0x9369,
+        .width = 64,
+        .height = 80,
+        .spi_calls = 0,
+    };
+    const size_t img_len = (size_t)info.width * info.height;
+    uint8_t *img = (uint8_t *)malloc(img_len);
+    assert(img != NULL);
+
+    xf_enroll_t *enroll = NULL;
+    assert(xf_core_enroll_begin_stages(&info, 12, &enroll) == XF_OK);
+
+    uint32_t completed = 0;
+    generate_wide_fingertip_view(img, info.width, info.height, TEST_SEED_PRIMARY, 0.0, 0.0);
+    assert(xf_core_enroll_step(enroll, img, img_len, &completed) == XF_OK);
+    assert(completed == 1u);
+
+    /* Near-duplicate touch shifted by only (2, -1) px (< 8.5 px = 0.42 mm) must be rejected
+     * as XF_ERR_DUPLICATE so enrollment slots are never wasted on identical skin! */
+    generate_wide_fingertip_view(img, info.width, info.height, TEST_SEED_PRIMARY, 2.0, -1.0);
+    assert(xf_core_enroll_step(enroll, img, img_len, &completed) == XF_ERR_DUPLICATE);
+    assert(completed == 1u);
+
+    /* Disconnected jump (+85, +85) nudges once with XF_ERR_TOO_FAR, then accepts on 2nd touch
+     * so enrollment guides connected tiling without ever trapping the user! */
+    generate_wide_fingertip_view(img, info.width, info.height, TEST_SEED_PRIMARY, 85.0, 85.0);
+    assert(xf_core_enroll_step(enroll, img, img_len, &completed) == XF_ERR_TOO_FAR);
+    assert(completed == 1u);
+
+    generate_wide_fingertip_view(img, info.width, info.height, TEST_SEED_PRIMARY, 86.0, 84.0);
+    assert(xf_core_enroll_step(enroll, img, img_len, &completed) == XF_OK);
+    assert(completed == 2u);
+
+    xf_core_enroll_free(enroll);
+    free(img);
+}
+
 int main(void) {
     test_brisk_enroll_and_identify();
     test_fw9369_coverage_enrollment_across_shifted_patches();
@@ -782,6 +822,7 @@ int main(void) {
     test_fw9369_recovers_from_release_calibration_error();
     test_fw9369_in_contact_burst_recapture();
     test_enroll_12_stages_and_adaptive_template_learning();
+    test_smart_enrollment_rejects_near_duplicate_and_forgives_intentional_jump();
     printf("All xf_core tests passed\n");
     return 0;
 }

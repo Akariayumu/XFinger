@@ -20,7 +20,8 @@ typedef enum xf_error {
     XF_ERR_LOW_QUALITY  = -7,
     XF_ERR_DUPLICATE    = -8,
     XF_ERR_NO_MATCH     = -9,
-    XF_ERR_INTERNAL     = -10
+    XF_ERR_INTERNAL     = -10,
+    XF_ERR_TOO_FAR      = -11
 } xf_error_t;
 
 typedef struct xf_transport {
