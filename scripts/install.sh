@@ -52,8 +52,17 @@ if launchctl print "gui/$(id -u)" >/dev/null 2>&1; then
     launchctl bootstrap "gui/$(id -u)" "$AGENT_PLIST"
 fi
 
-POWERKEY_INSTALL_SH="${POWERKEY_INSTALL_SH:-$(pwd)/../../xstation-v2-hackintosh/tools/powerkey/install.sh}"
-if [[ -f "$POWERKEY_INSTALL_SH" ]]; then
+POWERKEY_INSTALL_SH="${POWERKEY_INSTALL_SH:-}"
+if [[ -z "$POWERKEY_INSTALL_SH" ]]; then
+    for cand in "$(pwd)/../../xstation-v2-hackintosh/tools/powerkey/install.sh" \
+                "$(pwd)/../xstation-v2-hackintosh/tools/powerkey/install.sh"; do
+        if [[ -f "$cand" ]]; then
+            POWERKEY_INSTALL_SH="$cand"
+            break
+        fi
+    done
+fi
+if [[ -n "$POWERKEY_INSTALL_SH" && -f "$POWERKEY_INSTALL_SH" ]]; then
     echo "==> Updating PowerKeyDialog suppression hook ($POWERKEY_INSTALL_SH)"
     bash "$POWERKEY_INSTALL_SH"
 else

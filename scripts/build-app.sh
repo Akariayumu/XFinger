@@ -73,9 +73,14 @@ cat > "$APP/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
+KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
+if [[ -n "${KEYCHAIN_PASSWORD:-}" && -f "$KEYCHAIN" ]]; then
+    security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+fi
+
 SIGN_IDENTITY="${SIGN_IDENTITY:-}"
 if [[ -z "$SIGN_IDENTITY" ]]; then
-    if security find-identity -p codesigning 2>/dev/null | grep -q "\"$CERT_NAME\""; then
+    if security find-identity -p codesigning "$KEYCHAIN" 2>/dev/null | grep -q "\"$CERT_NAME\""; then
         SIGN_IDENTITY="$CERT_NAME"
     elif [[ -n "${KEYCHAIN_PASSWORD:-}" ]]; then
         KEYCHAIN_PASSWORD="$KEYCHAIN_PASSWORD" bash scripts/create-dev-cert.sh
@@ -86,6 +91,10 @@ if [[ -z "$SIGN_IDENTITY" ]]; then
     fi
 fi
 
-codesign --force --sign "$SIGN_IDENTITY" "$APP"
+if [[ "$SIGN_IDENTITY" != "-" && -f "$KEYCHAIN" ]]; then
+    codesign --force --keychain "$KEYCHAIN" --sign "$SIGN_IDENTITY" "$APP"
+else
+    codesign --force --sign "$SIGN_IDENTITY" "$APP"
+fi
 codesign -dv "$APP" 2>&1 | head -n 6
 echo "==> Built $APP (signed with: $SIGN_IDENTITY)"
