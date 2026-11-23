@@ -98,6 +98,8 @@ struct mock_bus {
     int finger_resting_on_arm;
     int hold_finger;
     int simulate_session_lost_on_wait;
+    int rearm_fixture_on_restart;
+    unsigned restart_count;
     unsigned blocking_wait_irq_calls;
 };
 
@@ -126,7 +128,14 @@ static void record_write(struct mock_bus *b, const uint8_t *tx, size_t n) {
 static uint32_t mock_spi(void *ctx, uint8_t *tx, size_t n) {
     struct mock_bus *b = (struct mock_bus *)ctx;
 
-    /* Handle initial prefer_running_application probe (0x70, 0x70, 0x10 0xef 0x20) */
+    /* Handle recovery fte3600_device_start (starts directly with 0xff 0x00 0x00 0x00 when state == FAULT) */
+    if (b->rearm_fixture_on_restart && b->next >= b->fixture->count &&
+        n == 4 && tx[0] == 0xff && tx[1] == 0 && tx[2] == 0 && tx[3] == 0) {
+        b->next = 0;
+        b->fw_warm_value = 2100;
+        b->rearm_fixture_on_restart = 0;
+        ++b->restart_count;
+    }
     if (b->app_probe_step < 3) {
         if (b->app_probe_step < 2 && n == 1 && tx[0] == 0x70) {
             ++b->app_probe_step;
@@ -493,10 +502,161 @@ static void test_fw9369_release_timeout_does_not_poison_session(void) {
     free(bus);
 }
 
+static void generate_wide_fingertip_view(uint8_t *pixels,
+                                         uint32_t width,
+                                         uint32_t height,
+                                         uint32_t seed,
+                                         double dx,
+                                         double dy) {
+    struct {
+        double x, y, sigma, amplitude;
+    } spots[240];
+
+    for (size_t i = 0; i < 240; ++i) {
+        spots[i].x = (double)((int)(next_rand(&seed) % 180) - 50);
+        spots[i].y = (double)((int)(next_rand(&seed) % 180) - 50);
+        spots[i].sigma = 1.1 + (next_rand(&seed) % 240) / 100.0;
+        spots[i].amplitude = (next_rand(&seed) & 1u) ? 52.0 : -52.0;
+    }
+    for (uint32_t y = 0; y < height; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+            double v = 128.0;
+            const double rx = (double)x + dx;
+            const double ry = (double)y + dy;
+            for (size_t i = 0; i < 240; ++i) {
+                const double ex = rx - spots[i].x;
+                const double ey = ry - spots[i].y;
+                v += spots[i].amplitude * exp(-(ex * ex + ey * ey) / (2.0 * spots[i].sigma * spots[i].sigma));
+            }
+            int iv = (int)floor(v + 0.5);
+            if (iv < 2) iv = 2;
+            if (iv > 253) iv = 253;
+            pixels[y * width + x] = (uint8_t)iv;
+        }
+    }
+}
+
+static void test_fw9369_coverage_enrollment_across_shifted_patches(void) {
+    /* FW9369 (64x80 = 3.2mm x 4.0mm side power-button sensor):
+     * Natural enrollment shifts of 1.6mm..4.8mm (32..96 px) across the fingertip
+     * must all be accepted without false FTE3600_AUTH_INCONSISTENT rejections,
+     * while preserving strict verification against all 8 enrolled regions. */
+    const xf_sensor_info_t info = {
+        .backend_model = 0x9369,
+        .chip_id = 0x9369,
+        .width = 64,
+        .height = 80,
+        .spi_calls = 0,
+    };
+    const size_t img_len = (size_t)info.width * info.height;
+    uint8_t *img = (uint8_t *)malloc(img_len);
+    assert(img != NULL);
+
+    xf_enroll_t *enroll = NULL;
+    assert(xf_core_enroll_begin(&info, &enroll) == XF_OK);
+
+    static const int patch_offsets[8][2] = {
+        {0, 0}, {34, 0}, {-34, 0}, {0, 34},
+        {0, -34}, {34, 34}, {-34, 34}, {34, -34}
+    };
+    for (uint32_t stage = 0; stage < 8; ++stage) {
+        uint32_t completed = 0;
+        generate_wide_fingertip_view(
+            img, info.width, info.height, TEST_SEED_PRIMARY,
+            patch_offsets[stage][0], patch_offsets[stage][1]);
+        const int rc = xf_core_enroll_step(enroll, img, img_len, &completed);
+        assert(rc == XF_OK);
+        assert(completed == stage + 1u);
+    }
+
+    uint8_t *tmpl = (uint8_t *)malloc(60000);
+    assert(tmpl != NULL);
+    size_t tmpl_len = 0;
+    assert(xf_core_enroll_finish(enroll, tmpl, 60000, &tmpl_len) == XF_OK);
+    xf_core_enroll_free(enroll);
+
+    const uint8_t *templates[1] = {tmpl};
+    const size_t tmpl_lens[1] = {tmpl_len};
+    int matched_idx = -1;
+    uint32_t inliers = 0;
+
+    /* Probe near first enrolled patch */
+    generate_wide_fingertip_view(img, info.width, info.height, TEST_SEED_PRIMARY, 4.0, -3.0);
+    assert(xf_core_identify(&info, img, img_len, templates, tmpl_lens, 1, &matched_idx, &inliers) == XF_OK);
+    assert(matched_idx == 0 && inliers >= 5u);
+
+    /* Probe near shifted peripheral patch (#8: +34, -34) */
+    generate_wide_fingertip_view(img, info.width, info.height, TEST_SEED_PRIMARY, 31.0, -32.0);
+    matched_idx = -1;
+    inliers = 0;
+    assert(xf_core_identify(&info, img, img_len, templates, tmpl_lens, 1, &matched_idx, &inliers) == XF_OK);
+    assert(matched_idx == 0 && inliers >= 5u);
+
+    /* Impostor finger must still be rejected */
+    generate_wide_fingertip_view(img, info.width, info.height, TEST_SEED_OTHER, 0.0, 0.0);
+    matched_idx = 99;
+    assert(xf_core_identify(&info, img, img_len, templates, tmpl_lens, 1, &matched_idx, &inliers) == XF_ERR_NO_MATCH);
+    assert(matched_idx == -1);
+
+    free(tmpl);
+    free(img);
+}
+
+static void test_fw9369_recovers_from_release_calibration_error(void) {
+    /* Reproduces live FW9369 enrollment IO error:
+     * When a user's fingertip trails off row 79 during release warm_baseline
+     * (work_image - baseline > 300 -> UNDEFINED_NEIGHBORHOOD -> CALIBRATION_ERROR),
+     * wait_finger_up and wait_and_capture must self-heal via cold device_start
+     * instead of latching needs_reopen = 1 and aborting enrollment with XF_ERR_IO! */
+    struct mock_bus *bus = (struct mock_bus *)calloc(1, sizeof(*bus));
+    assert(bus != NULL);
+    bus->fixture = &fixtures[0]; /* word-cold-9362 (FW9369 64x80) */
+    bus->mode = 0x50;
+    bus->fw_warm_value = 2100;
+    bus->fw_down_status = 2u;
+    bus->fw_up_status = 4u;
+
+    const xf_transport_t transport = {
+        .spi = mock_spi,
+        .reset = mock_reset,
+        .wait_irq = mock_wait_irq,
+        .wait_ms = mock_wait_ms,
+        .wait_us = mock_wait_us,
+        .clock_ms = mock_clock_ms,
+        .is_cancelled = mock_is_cancelled,
+    };
+
+    xf_session_t *session = NULL;
+    assert(xf_core_open_custom(&transport, bus, NULL, &session) == XF_OK);
+
+    /* 1. Capture first frame -> arms UP and sets fw_maintenance_pending = 1 */
+    bus->fw_status = 2u;
+    uint8_t pixels[64 * 80];
+    size_t out_len = 0;
+    assert(xf_core_wait_and_capture(session, 1000, pixels, sizeof(pixels), &out_len) == XF_OK);
+
+    /* 2. Trailing edge on row 79 causes warm_baseline > +300 -> CALIBRATION_ERROR;
+     *    session must cold-restart FW9369 cleanly and succeed without XF_ERR_IO! */
+    bus->fw_warm_value = 3400; /* triggers UNDEFINED_NEIGHBORHOOD in warm_baseline */
+    bus->rearm_fixture_on_restart = 1;
+    assert(xf_core_wait_finger_up(session, 2000) == XF_OK);
+    assert(bus->restart_count == 1u);
+
+    /* 3. Subsequent capture must succeed cleanly (needs_reopen == 0) */
+    bus->fw_status = 2u;
+    assert(xf_core_wait_and_capture(session, 1000, pixels, sizeof(pixels), &out_len) == XF_OK);
+    assert(out_len == sizeof(pixels));
+
+    xf_core_close(session);
+    free(bus);
+}
+
 int main(void) {
     test_brisk_enroll_and_identify();
+    test_fw9369_coverage_enrollment_across_shifted_patches();
     test_s0ix_resting_finger_and_session_lost();
     test_fw9369_release_timeout_does_not_poison_session();
+    test_fw9369_recovers_from_release_calibration_error();
     printf("All xf_core tests passed\n");
     return 0;
 }

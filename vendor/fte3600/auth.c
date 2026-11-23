@@ -1,6 +1,10 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Persistent enrollment/gallery wrapper for the approved Sam7 BRISK core.
  * This is personal test authentication, without population FAR/FRR claims.
+ *
+ * Modified 2026-11-23 for XFinger: extend coverage_enrollment() to <= 64x80
+ * (3.2 mm x 4.0 mm) side power-button sensors so natural finger shifts during
+ * 8-stage enrollment widen template coverage instead of failing consistent().
  */
 #include "fte3600_auth.h"
 /* The independent device API and imported sensor enum both name UNKNOWN.
@@ -327,7 +331,9 @@ describe_closest (const Fte3600AuthTemplate *print, const Fte3600BriskFeatureSet
 static gboolean
 coverage_enrollment (const Fte3600MatchProfile *profile)
 {
-  return profile && profile->width <= 40;
+  return profile && (profile->width <= 40 ||
+                     (profile->width <= 64 &&
+                      (guint32) profile->width * profile->height <= 64u * 80u));
 }
 
 static gboolean

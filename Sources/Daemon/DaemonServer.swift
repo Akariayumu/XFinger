@@ -601,6 +601,12 @@ public final class DaemonEngine {
         return emitted
     }
 
+    private func logEnroll(_ message: String) {
+        if let data = "[xfingerd] enroll: \(message)\n".data(using: .utf8) {
+            FileHandle.standardError.write(data)
+        }
+    }
+
     public func runEnrollSession(
         request: XFRequest,
         peer: PeerInfo,
@@ -624,54 +630,133 @@ public final class DaemonEngine {
             return
         }
 
+        let tOpen0 = DispatchTime.now().uptimeNanoseconds
         guard case .success(let chip) = sensor.openSession() else {
-            _ = onEvent(XFEvent(kind: "error", code: "sensor_unavailable", message: "Fingerprint sensor unavailable"))
+            _ = onEvent(XFEvent(kind: "error", code: "sensor_unavailable", message: "指纹传感器不可用"))
             return
         }
+        let openMs = Double(DispatchTime.now().uptimeNanoseconds - tOpen0) / 1_000_000.0
+        logEnroll("opened \(chip.displayName) in \(String(format: "%.1f", openMs)) ms")
         setCachedChipSummary(chip)
         defer { sensor.closeSession() }
 
         guard let handle = sensor.beginEnrollment(chip: chip) else {
-            _ = onEvent(XFEvent(kind: "error", code: "enroll_init_failed", message: "Unsupported sensor profile"))
+            _ = onEvent(XFEvent(kind: "error", code: "enroll_init_failed", message: "不支持的传感器型号"))
             return
         }
 
+        let total = XFingerConstants.enrollStages
         var completed = 0
-        _ = onEvent(XFEvent(kind: "enroll_progress", stage: 0, totalStages: XFingerConstants.enrollStages, message: "Rest your finger on the power button"))
+        var consecutiveIoRecoveries = 0
+        _ = onEvent(XFEvent(
+            kind: "enroll_progress",
+            stage: 0,
+            totalStages: total,
+            message: "请轻触电源键指纹传感器（第 1/\(total) 次）"
+        ))
 
-        while completed < XFingerConstants.enrollStages && !isCancelled() {
+        while completed < total && !isCancelled() {
+            let tCap0 = DispatchTime.now().uptimeNanoseconds
             switch sensor.waitAndCapture(timeoutMs: 15000) {
             case .timeout:
-                if !onEvent(XFEvent(kind: "retry", stage: completed, totalStages: XFingerConstants.enrollStages, code: "timeout", message: "Timed out waiting for touch; try again")) {
+                logEnroll("waitAndCapture timed out at stage \(completed)/\(total)")
+                if !onEvent(XFEvent(
+                    kind: "retry",
+                    stage: completed,
+                    totalStages: total,
+                    code: "timeout",
+                    message: "等待触碰超时，请继续轻触电源键（第 \(completed + 1)/\(total) 次）"
+                )) {
                     return
                 }
             case .cancelled:
+                logEnroll("cancelled at stage \(completed)/\(total)")
                 return
             case .sessionLost:
-                _ = onEvent(XFEvent(kind: "error", code: "session_lost", message: "Enrollment interrupted by sleep"))
+                logEnroll("session lost due to sleep at stage \(completed)/\(total)")
+                _ = onEvent(XFEvent(kind: "error", code: "session_lost", message: "系统休眠导致录入中断，请重新开始"))
                 return
             case .ioError(let msg):
+                if !isCancelled() && consecutiveIoRecoveries < 3 {
+                    consecutiveIoRecoveries += 1
+                    logEnroll("ioError at stage \(completed)/\(total) (\(msg)); recovery reopen #\(consecutiveIoRecoveries)")
+                    if case .success(let reopened) = sensor.openSession(), reopened == chip {
+                        if !onEvent(XFEvent(
+                            kind: "retry",
+                            stage: completed,
+                            totalStages: total,
+                            code: "sensor_recovered",
+                            message: "传感器已自动恢复，请抬起手指后再次轻触电源键（第 \(completed + 1)/\(total) 次）"
+                        )) {
+                            return
+                        }
+                        continue
+                    }
+                }
+                logEnroll("unrecoverable ioError at stage \(completed)/\(total): \(msg)")
                 _ = onEvent(XFEvent(kind: "error", code: "sensor_io", message: msg))
                 return
             case .captured(var pixels):
+                consecutiveIoRecoveries = 0
+                let capMs = Double(DispatchTime.now().uptimeNanoseconds - tCap0) / 1_000_000.0
                 defer { pixels.resetBytes(in: 0..<pixels.count) }
                 switch handle.addSample(pixels: pixels) {
                 case .accepted(let count):
                     completed = count
-                    if !onEvent(XFEvent(kind: "enroll_progress", stage: completed, totalStages: XFingerConstants.enrollStages, message: "Sample \(completed)/\(XFingerConstants.enrollStages) captured — lift finger")) {
-                        return
+                    if completed >= total {
+                        logEnroll("accepted final stage \(completed)/\(total) (wait+cap=\(String(format: "%.1f", capMs)) ms)")
+                        if !onEvent(XFEvent(
+                            kind: "enroll_progress",
+                            stage: completed,
+                            totalStages: total,
+                            message: "第 \(completed)/\(total) 次采集成功，正在保存指纹模板…"
+                        )) {
+                            return
+                        }
+                    } else {
+                        if !onEvent(XFEvent(
+                            kind: "enroll_progress",
+                            stage: completed,
+                            totalStages: total,
+                            message: "第 \(completed)/\(total) 次采集成功 — 请抬起手指"
+                        )) {
+                            return
+                        }
+                        let tUp0 = DispatchTime.now().uptimeNanoseconds
+                        let lifted = sensor.waitFingerUp(timeoutMs: 4000)
+                        let upMs = Double(DispatchTime.now().uptimeNanoseconds - tUp0) / 1_000_000.0
+                        logEnroll("accepted stage \(completed)/\(total) (wait+cap=\(String(format: "%.1f", capMs)) ms, lift=\(String(format: "%.1f", upMs)) ms, ok=\(lifted))")
+                        if isCancelled() { return }
+                        if !onEvent(XFEvent(
+                            kind: "enroll_progress",
+                            stage: completed,
+                            totalStages: total,
+                            message: "请稍微移动手指位置，再次轻触电源键（第 \(completed + 1)/\(total) 次）"
+                        )) {
+                            return
+                        }
                     }
-                    _ = sensor.waitFingerUp(timeoutMs: 4000)
                 case .retry(let reason, let count):
                     completed = count
-                    let hint = (reason == "duplicate")
-                        ? "Shift your finger angle slightly before touching again"
-                        : "Press slightly firmer across the sensor surface"
-                    if !onEvent(XFEvent(kind: "retry", stage: completed, totalStages: XFingerConstants.enrollStages, code: reason, message: hint)) {
+                    let liftNotice = (reason == "duplicate")
+                        ? "与已采样本重叠过多 — 请先抬起手指"
+                        : "接触面积不足或图像模糊 — 请先抬起手指"
+                    if !onEvent(XFEvent(kind: "retry", stage: completed, totalStages: total, code: reason, message: liftNotice)) {
                         return
                     }
-                    _ = sensor.waitFingerUp(timeoutMs: 4000)
+                    let tUp0 = DispatchTime.now().uptimeNanoseconds
+                    let lifted = sensor.waitFingerUp(timeoutMs: 4000)
+                    let upMs = Double(DispatchTime.now().uptimeNanoseconds - tUp0) / 1_000_000.0
+                    logEnroll("retry(\(reason)) at stage \(completed)/\(total) (wait+cap=\(String(format: "%.1f", capMs)) ms, lift=\(String(format: "%.1f", upMs)) ms, ok=\(lifted))")
+                    if isCancelled() { return }
+                    let nextPrompt = (reason == "duplicate")
+                        ? "请换一个手指位置，再次轻触电源键（第 \(completed + 1)/\(total) 次）"
+                        : "请让指腹贴合电源键表面，再次轻触电源键（第 \(completed + 1)/\(total) 次）"
+                    if !onEvent(XFEvent(kind: "enroll_progress", stage: completed, totalStages: total, message: nextPrompt)) {
+                        return
+                    }
                 case .failed(let msg):
+                    logEnroll("addSample failed: \(msg)")
                     _ = onEvent(XFEvent(kind: "error", code: "enroll_failed", message: msg))
                     return
                 }
@@ -708,11 +793,11 @@ public final class DaemonEngine {
             return
         }
         guard let loaded = try? templateStore.loadTemplates(uid: ctx.uid), !loaded.isEmpty else {
-            _ = onEvent(XFEvent(kind: "error", code: "no_templates", message: "Enroll at least one finger first"))
+            _ = onEvent(XFEvent(kind: "error", code: "no_templates", message: "请先录入至少一枚指纹"))
             return
         }
         guard case .success(let chip) = sensor.openSession() else {
-            _ = onEvent(XFEvent(kind: "error", code: "sensor_unavailable", message: "Fingerprint sensor unavailable"))
+            _ = onEvent(XFEvent(kind: "error", code: "sensor_unavailable", message: "指纹传感器不可用"))
             return
         }
         setCachedChipSummary(chip)
@@ -722,7 +807,7 @@ public final class DaemonEngine {
         while !isCancelled() {
             switch sensor.waitAndCapture(timeoutMs: 10000) {
             case .timeout:
-                _ = onEvent(XFEvent(kind: "error", code: "timeout", message: "No touch detected"))
+                _ = onEvent(XFEvent(kind: "error", code: "timeout", message: "10 秒内未检测到触碰"))
                 return
             case .cancelled, .sessionLost:
                 return
@@ -734,16 +819,20 @@ public final class DaemonEngine {
                 switch sensor.identify(pixels: pixels, chip: chip, templates: datas) {
                 case .matched(let idx, _):
                     let rec = loaded[idx].record
-                    _ = onEvent(XFEvent(kind: "matched", fingerId: rec.id, label: rec.label, message: "Matched \(rec.label)"))
+                    _ = onEvent(XFEvent(kind: "matched", fingerId: rec.id, label: rec.label, message: "识别成功：\(rec.label)"))
                     return
                 case .noMatch:
-                    _ = onEvent(XFEvent(kind: "retry", code: "no_match", message: "Did not match any enrolled finger"))
+                    _ = onEvent(XFEvent(kind: "retry", code: "no_match", message: "未匹配到已录入的指纹"))
                     return
                 case .lowQuality:
-                    if !onEvent(XFEvent(kind: "retry", code: "low_quality", message: "Low quality touch — try again")) {
+                    if !onEvent(XFEvent(kind: "retry", code: "low_quality", message: "接触面积不足，请抬起手指后再次轻触")) {
                         return
                     }
                     _ = sensor.waitFingerUp(timeoutMs: 2000)
+                    if isCancelled() { return }
+                    if !onEvent(XFEvent(kind: "retry", code: "low_quality", message: "请再次轻触电源键测试识别…")) {
+                        return
+                    }
                 case .error(let msg):
                     _ = onEvent(XFEvent(kind: "error", code: "match_error", message: msg))
                     return

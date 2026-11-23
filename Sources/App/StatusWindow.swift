@@ -329,8 +329,13 @@ final class StatusWindowController: NSWindowController, NSTableViewDataSource, N
             guard let self = self else { return }
             switch evt.kind {
             case "enroll_progress":
-                self.enrollProgress.doubleValue = Double(evt.stage ?? 0)
+                let prevStage = Int(self.enrollProgress.doubleValue)
+                let nextStage = evt.stage ?? 0
+                self.enrollProgress.doubleValue = Double(nextStage)
                 self.feedbackLabel.stringValue = evt.message ?? "请轻触电源键指纹传感器…"
+                if nextStage > prevStage {
+                    NSSound(named: "Tink")?.play()
+                }
             case "retry":
                 self.feedbackLabel.stringValue = evt.message ?? "请调整手指位置再试一次"
             case "ok":
@@ -339,6 +344,7 @@ final class StatusWindowController: NSWindowController, NSTableViewDataSource, N
                 self.feedbackLabel.stringValue = "录入完成：\(evt.label ?? "")"
                 self.fingers = evt.fingers ?? self.fingers
                 self.tableView.reloadData()
+                NSSound(named: "Glass")?.play()
             case "error":
                 self.cancelOpButton.isHidden = true
                 self.feedbackLabel.stringValue = "录入中断：\(evt.message ?? evt.code ?? "错误")"

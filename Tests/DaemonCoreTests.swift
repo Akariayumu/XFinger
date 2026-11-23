@@ -50,10 +50,32 @@ final class InMemoryKeychainBackend: KeychainStoring {
     }
 }
 
+final class ScriptedEnrollHandle: SensorEnrollHandle {
+    var scriptedSteps: [SensorEnrollStepResult]
+    var finalTemplate = Data([0xAA, 0xBB, 0xCC, 0xDD])
+
+    init(steps: [SensorEnrollStepResult]) {
+        self.scriptedSteps = steps
+    }
+
+    func addSample(pixels: Data) -> SensorEnrollStepResult {
+        guard !scriptedSteps.isEmpty else {
+            return .failed("unexpected addSample")
+        }
+        return scriptedSteps.removeFirst()
+    }
+
+    func finish() -> Result<Data, SensorBackendError> {
+        return .success(finalTemplate)
+    }
+}
+
 final class ScriptedSensorBackend: SensorOperating {
-    var chipInfo = SensorChipSummary(backendModel: 0x9361, chipId: 0x9361, width: 64, height: 80)
+    var chipInfo = SensorChipSummary(backendModel: 0x9369, chipId: 0x9369, width: 64, height: 80)
     var scriptedCaptures: [SensorCaptureResult] = []
     var scriptedIdentifies: [SensorIdentifyResult] = []
+    var enrollHandle: SensorEnrollHandle?
+    var onWaitFingerUp: (() -> Void)?
     var openCount = 0
     var closeCount = 0
     private(set) var isOpen = false
@@ -74,6 +96,7 @@ final class ScriptedSensorBackend: SensorOperating {
     }
 
     func waitFingerUp(timeoutMs: UInt32) -> Bool {
+        onWaitFingerUp?()
         return true
     }
 
@@ -85,7 +108,7 @@ final class ScriptedSensorBackend: SensorOperating {
     }
 
     func beginEnrollment(chip: SensorChipSummary) -> SensorEnrollHandle? {
-        return nil
+        return enrollHandle
     }
 
     func closeSession() {
@@ -403,6 +426,83 @@ struct DaemonCoreTests {
         check(info?.isAuthorizedClient == false, "unsigned test binary must NOT be authorized for XFinger Dev Signing")
     }
 
+    static func testEnrollSessionEmitsPostLiftReadyPromptBetweenTouches() throws {
+        let (tmp, _, _, _, sensor, engine) = try makeFixture(isLocked: false)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        var trace: [String] = []
+        let frame = Data(repeating: 0x77, count: 64 * 80)
+        // 1 accepted + 1 retry + 7 remaining accepted = 9 captures total
+        sensor.scriptedCaptures = Array(repeating: .captured(frame), count: 9)
+        sensor.enrollHandle = ScriptedEnrollHandle(steps: [
+            .accepted(completed: 1),
+            .retry(reason: "low_quality", completed: 1),
+            .accepted(completed: 2),
+            .accepted(completed: 3),
+            .accepted(completed: 4),
+            .accepted(completed: 5),
+            .accepted(completed: 6),
+            .accepted(completed: 7),
+            .accepted(completed: 8),
+        ])
+        sensor.onWaitFingerUp = {
+            trace.append("finger_up")
+        }
+
+        let peer = PeerInfo(uid: 501, pid: 1234, executablePath: "/Applications/XFinger.app/Contents/MacOS/XFinger", isAuthorizedClient: true)
+        let req = XFRequest(op: "enroll_start", label: "右手拇指", password: "Correct#Pass9")
+        var events: [XFEvent] = []
+        engine.runEnrollSession(request: req, peer: peer, isCancelled: { false }) { evt in
+            trace.append("\(evt.kind):\(evt.stage ?? -1):\(evt.message ?? "")")
+            events.append(evt)
+            return true
+        }
+
+        check(events.last?.kind == "ok", "expected enrollment completion ok event")
+        // Verify that EVERY finger_up before the final 8th sample is IMMEDIATELY followed by a ready-to-touch prompt
+        // (so the UI never stays frozen on a 'lift finger' prompt while waitAndCapture blocks!)
+        let upIndices = trace.enumerated().compactMap { $0.element == "finger_up" ? $0.offset : nil }
+        check(upIndices.count == 8, "expected 8 waitFingerUp calls (stages 1..7 + 1 retry, no redundant wait after stage 8), got \(upIndices.count)")
+        for idx in upIndices {
+            check(idx + 1 < trace.count, "expected prompt event after finger_up at \(idx)")
+            let nextEntry = trace[idx + 1]
+            check(nextEntry.hasPrefix("enroll_progress:"), "expected enroll_progress ready prompt right after finger_up, got \(nextEntry)")
+            check(!nextEntry.contains("抬起") || nextEntry.contains("轻触"), "post-lift prompt must instruct user to touch again, got \(nextEntry)")
+        }
+    }
+
+    static func testEnrollSessionRecoversTransientIoErrorWithoutLosingProgress() throws {
+        let (tmp, _, _, _, sensor, engine) = try makeFixture(isLocked: false)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let frame = Data(repeating: 0x66, count: 64 * 80)
+        // Stages 1..3 succeed, then a transient sensor IO error occurs, then stages 4..8 succeed
+        sensor.scriptedCaptures = [
+            .captured(frame),
+            .captured(frame),
+            .captured(frame),
+            .ioError("hardware/IO error"),
+            .captured(frame),
+            .captured(frame),
+            .captured(frame),
+            .captured(frame),
+            .captured(frame),
+        ]
+        sensor.enrollHandle = ScriptedEnrollHandle(steps: (1...8).map { .accepted(completed: $0) })
+
+        let peer = PeerInfo(uid: 501, pid: 1234, executablePath: "/Applications/XFinger.app/Contents/MacOS/XFinger", isAuthorizedClient: true)
+        let req = XFRequest(op: "enroll_start", label: "左手食指", password: "Correct#Pass9")
+        var events: [XFEvent] = []
+        engine.runEnrollSession(request: req, peer: peer, isCancelled: { false }) { evt in
+            events.append(evt)
+            return true
+        }
+
+        check(events.last?.kind == "ok", "transient sensor IO error must self-recover and complete enrollment without aborting, got \(String(describing: events.last))")
+        check(sensor.openCount == 2, "expected initial open + 1 recovery reopen, got \(sensor.openCount)")
+        check(!events.contains(where: { $0.kind == "error" }), "must not emit terminal error on recoverable transient IO error")
+    }
+
     static func main() {
         do {
             try testFourGateUnlockRejectsWhenScreenUnlocked()
@@ -415,7 +515,9 @@ struct DaemonCoreTests {
             try testSystemKeychainBackendRoundTripInExplicitKeychainFile()
             try testSocketServerRejectsUnauthorizedCancelAndAllowsConcurrentStatus()
             try testSystemPeerValidatorLivePidAndRequirementPinning()
-            print("All 10 DaemonCoreTests passed")
+            try testEnrollSessionEmitsPostLiftReadyPromptBetweenTouches()
+            try testEnrollSessionRecoversTransientIoErrorWithoutLosingProgress()
+            print("All 12 DaemonCoreTests passed")
         } catch {
             FileHandle.standardError.write("Unexpected error in DaemonCoreTests: \(error)\n".data(using: .utf8)!)
             exit(1)

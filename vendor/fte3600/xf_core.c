@@ -587,7 +587,54 @@ static int ft9368_has_contact(xf_session_t *s) {
     return (info[1] == 0x11 && info[2] == 0x11) ? 1 : 0;
 }
 
+static int is_recoverable_fw9369_error(const xf_session_t *s, enum fte3600_device_error e) {
+    if (s->latched_err != 0) {
+        return 0;
+    }
+    return e == FTE3600_DEVICE_RECOVERY_REQUIRED ||
+           e == FTE3600_DEVICE_CALIBRATION_ERROR ||
+           e == FTE3600_DEVICE_ACQUISITION_ERROR ||
+           e == FTE3600_DEVICE_STARTUP_ERROR;
+}
+
+static int restart_device_cleanly(xf_session_t *s, uint32_t max_wait_ms) {
+    if (s->latched_err == XF_ERR_SESSION_LOST) {
+        return XF_ERR_SESSION_LOST;
+    }
+    uint64_t start = s->dev_cfg.io.clock_ms(s->dev_cfg.io.context);
+    for (;;) {
+        if (s->transport.is_cancelled && s->transport.is_cancelled(s->transport_ctx)) {
+            s->needs_reopen = 1;
+            return XF_ERR_CANCELLED;
+        }
+        if (s->latched_err != XF_ERR_SESSION_LOST) {
+            s->latched_err = 0;
+        }
+        (void)fte3600_device_cancel(s->dev);
+        enum fte3600_device_error e = fte3600_device_start(s->dev);
+        if (e == FTE3600_DEVICE_OK) {
+            s->needs_reopen = 0;
+            return XF_OK;
+        }
+        if (s->latched_err != 0) {
+            s->needs_reopen = 1;
+            return s->latched_err;
+        }
+        uint64_t elapsed = s->dev_cfg.io.clock_ms(s->dev_cfg.io.context) - start;
+        if (elapsed >= max_wait_ms) {
+            s->needs_reopen = 1;
+            return XF_ERR_IO;
+        }
+        uint32_t rem = max_wait_ms - (uint32_t)elapsed;
+        s->dev_cfg.io.wait_ms(s->dev_cfg.io.context, rem < 120u ? rem : 120u);
+    }
+}
+
 static int wait_fw_or_raw_release(xf_session_t *s, uint32_t timeout_ms) {
+    struct fte3600_device_status st;
+    memset(&st, 0, sizeof(st));
+    (void)fte3600_device_get_status(s->dev, &st);
+
     uint64_t start = s->dev_cfg.io.clock_ms(s->dev_cfg.io.context);
     for (;;) {
         if (s->transport.is_cancelled && s->transport.is_cancelled(s->transport_ctx)) {
@@ -602,8 +649,14 @@ static int wait_fw_or_raw_release(xf_session_t *s, uint32_t timeout_ms) {
             if (e == FTE3600_DEVICE_OK) continue;
         }
         if (e != FTE3600_DEVICE_OK) {
+            if (st.model == FTE3600_MODEL_FW9369 && is_recoverable_fw9369_error(s, e)) {
+                uint64_t elapsed = s->dev_cfg.io.clock_ms(s->dev_cfg.io.context) - start;
+                uint32_t rem = (elapsed < timeout_ms) ? (timeout_ms - (uint32_t)elapsed) : 0u;
+                /* Cold restart validates clean no-finger FDT & image baselines, confirming lift */
+                return restart_device_cleanly(s, rem > 600u ? rem : 600u);
+            }
             s->needs_reopen = 1;
-            return XF_ERR_IO;
+            return (s->latched_err < 0) ? s->latched_err : XF_ERR_IO;
         }
         if (released) {
             return XF_OK;
@@ -627,7 +680,10 @@ int xf_core_wait_and_capture(xf_session_t *s,
         return XF_ERR_ARGS;
     }
     if (s->needs_reopen) {
-        return XF_ERR_IO;
+        int rrc = restart_device_cleanly(s, timeout_ms < 2000u ? timeout_ms : 2000u);
+        if (rrc != XF_OK) {
+            return rrc;
+        }
     }
 
     struct fte3600_device_status st;
@@ -651,6 +707,11 @@ int xf_core_wait_and_capture(xf_session_t *s,
     }
 
     enum fte3600_device_error e = fte3600_device_arm(s->dev);
+    if (e != FTE3600_DEVICE_OK && st.model == FTE3600_MODEL_FW9369 && is_recoverable_fw9369_error(s, e)) {
+        if (restart_device_cleanly(s, 1500u) == XF_OK) {
+            e = fte3600_device_arm(s->dev);
+        }
+    }
     if (e != FTE3600_DEVICE_OK) {
         return (s->latched_err < 0) ? s->latched_err : XF_ERR_IO;
     }
@@ -698,6 +759,14 @@ int xf_core_wait_and_capture(xf_session_t *s,
                 break;
             }
             if (e != FTE3600_DEVICE_NO_FRAME) {
+                if (is_recoverable_fw9369_error(s, e) && s->recoveries < 6) {
+                    ++s->recoveries;
+                    uint32_t rwait = rem_ms < 2000u ? (rem_ms > 600u ? rem_ms : 600u) : 2000u;
+                    if (restart_device_cleanly(s, rwait) == XF_OK &&
+                        fte3600_device_arm(s->dev) == FTE3600_DEVICE_OK) {
+                        continue;
+                    }
+                }
                 s->needs_reopen = 1;
                 (void)fte3600_device_cancel(s->dev);
                 return (s->latched_err < 0) ? s->latched_err : XF_ERR_IO;
