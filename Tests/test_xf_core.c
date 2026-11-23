@@ -651,12 +651,137 @@ static void test_fw9369_recovers_from_release_calibration_error(void) {
     free(bus);
 }
 
+static void test_fw9369_in_contact_burst_recapture(void) {
+    struct mock_bus *bus = (struct mock_bus *)calloc(1, sizeof(*bus));
+    assert(bus != NULL);
+    bus->fixture = &fixtures[0]; /* word-cold-9362 (FW9369 64x80) */
+    bus->mode = 0x50;
+    bus->fw_warm_value = 2100;
+    bus->fw_down_status = 2u;
+    bus->fw_up_status = 0u; /* finger remains held down */
+
+    const xf_transport_t transport = {
+        .spi = mock_spi,
+        .reset = mock_reset,
+        .wait_irq = mock_wait_irq,
+        .wait_ms = mock_wait_ms,
+        .wait_us = mock_wait_us,
+        .clock_ms = mock_clock_ms,
+        .is_cancelled = mock_is_cancelled,
+    };
+
+    xf_session_t *session = NULL;
+    assert(xf_core_open_custom(&transport, bus, NULL, &session) == XF_OK);
+
+    bus->fw_status = 2u;
+    bus->frames = 0;
+    uint32_t t0 = mock_clock_ms(bus);
+    uint8_t pixels[64 * 80];
+    size_t out_len = 0;
+    assert(xf_core_wait_and_capture(session, 1000, pixels, sizeof(pixels), &out_len) == XF_OK);
+    assert(out_len == sizeof(pixels));
+    assert(bus->frames == 1u);
+    assert(mock_clock_ms(bus) - t0 >= 35u); /* finger-landing settle delay applied */
+
+    /* While finger remains held (UP bit 4 == 0), in-contact recapture succeeds */
+    assert(xf_core_recapture_in_contact(session, 35, pixels, sizeof(pixels), &out_len) == XF_OK);
+    assert(out_len == sizeof(pixels));
+    assert(bus->frames == 2u);
+
+    /* Once finger lifts (UP bit 4 == 4), recapture returns XF_ERR_TIMEOUT without clearing UP latch */
+    bus->fw_up_status = 4u;
+    bus->fw_status = 4u;
+    assert(xf_core_recapture_in_contact(session, 35, pixels, sizeof(pixels), &out_len) == XF_ERR_TIMEOUT);
+    assert((bus->fw_status & 4u) != 0);
+    assert(xf_core_wait_finger_up(session, 500) == XF_OK);
+
+    xf_core_close(session);
+    free(bus);
+}
+
+static void test_enroll_12_stages_and_adaptive_template_learning(void) {
+    const xf_sensor_info_t info = {
+        .backend_model = 0x9369,
+        .chip_id = 0x9369,
+        .width = 64,
+        .height = 80,
+        .spi_calls = 0,
+    };
+    const size_t img_len = (size_t)info.width * info.height;
+    uint8_t *img = (uint8_t *)malloc(img_len);
+    assert(img != NULL);
+
+    xf_enroll_t *enroll = NULL;
+    assert(xf_core_enroll_begin_stages(&info, 12, &enroll) == XF_OK);
+    assert(enroll != NULL);
+
+    /* 6 habitual-grip center touches + 6 surrounding halo touches */
+    static const int offsets[12][2] = {
+        {0, 0}, {3, -2}, {-3, 2}, {2, 4}, {-4, -3}, {5, 1},
+        {14, 0}, {-14, 0}, {0, 16}, {0, -16}, {12, 14}, {-12, -14}
+    };
+    for (uint32_t stage = 0; stage < 12; ++stage) {
+        uint32_t completed = 0;
+        generate_wide_fingertip_view(img, info.width, info.height, TEST_SEED_PRIMARY,
+                                     offsets[stage][0], offsets[stage][1]);
+        assert(xf_core_enroll_step(enroll, img, img_len, &completed) == XF_OK);
+        assert(completed == stage + 1u);
+    }
+
+    uint8_t *tmpl = (uint8_t *)malloc(180000);
+    uint8_t *learned_tmpl = (uint8_t *)malloc(180000);
+    assert(tmpl != NULL && learned_tmpl != NULL);
+    size_t tmpl_len = 0;
+    assert(xf_core_enroll_finish(enroll, tmpl, 180000, &tmpl_len) == XF_OK);
+    xf_core_enroll_free(enroll);
+
+    /* Far-shifted probe (+60, 0) initially misses (+60 is 46 px past rightmost +14 sample) */
+    const uint8_t *templates[1] = {tmpl};
+    size_t tmpl_lens[1] = {tmpl_len};
+    int matched_idx = -1;
+    xf_identify_stats_t stats = {0};
+    size_t learned_len = 0;
+    generate_wide_fingertip_view(img, info.width, info.height, TEST_SEED_PRIMARY, 60.0, 0.0);
+    assert(xf_core_identify_and_learn(&info, img, img_len, templates, tmpl_lens, 1,
+                                      &matched_idx, &stats, learned_tmpl, 180000, &learned_len) == XF_ERR_NO_MATCH);
+    assert(learned_len == 0);
+
+    /* Bridge touch at (+36, 0) matches (+14, 0) with moderate inliers -> adaptively learned! */
+    generate_wide_fingertip_view(img, info.width, info.height, TEST_SEED_PRIMARY, 36.0, 0.0);
+    assert(xf_core_identify_and_learn(&info, img, img_len, templates, tmpl_lens, 1,
+                                      &matched_idx, &stats, learned_tmpl, 180000, &learned_len) == XF_OK);
+    assert(matched_idx == 0);
+    assert(stats.probe_features > 50u && stats.best_inliers >= 6u);
+    assert(learned_len > tmpl_len);
+
+    /* Now far-shifted probe (+60, 0) matches the newly learned (+36, 0) slot! */
+    templates[0] = learned_tmpl;
+    tmpl_lens[0] = learned_len;
+    size_t learned_len2 = 0;
+    generate_wide_fingertip_view(img, info.width, info.height, TEST_SEED_PRIMARY, 60.0, 0.0);
+    assert(xf_core_identify_and_learn(&info, img, img_len, templates, tmpl_lens, 1,
+                                      &matched_idx, &stats, tmpl, 180000, &learned_len2) == XF_OK);
+    assert(matched_idx == 0);
+
+    /* Impostor finger is NEVER learned */
+    generate_wide_fingertip_view(img, info.width, info.height, TEST_SEED_OTHER, 0.0, 0.0);
+    assert(xf_core_identify_and_learn(&info, img, img_len, templates, tmpl_lens, 1,
+                                      &matched_idx, &stats, tmpl, 180000, &learned_len2) == XF_ERR_NO_MATCH);
+    assert(learned_len2 == 0);
+
+    free(learned_tmpl);
+    free(tmpl);
+    free(img);
+}
+
 int main(void) {
     test_brisk_enroll_and_identify();
     test_fw9369_coverage_enrollment_across_shifted_patches();
     test_s0ix_resting_finger_and_session_lost();
     test_fw9369_release_timeout_does_not_poison_session();
     test_fw9369_recovers_from_release_calibration_error();
+    test_fw9369_in_contact_burst_recapture();
+    test_enroll_12_stages_and_adaptive_template_learning();
     printf("All xf_core tests passed\n");
     return 0;
 }

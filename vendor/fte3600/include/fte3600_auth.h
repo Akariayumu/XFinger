@@ -1,4 +1,7 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
+ * Modified 2026-11-23 for XFinger: support 8..24 sub-template galleries and
+ * verified adaptive probe enrichment on narrow side power-button sensors.
+ */
 #ifndef FTE3600_AUTH_H
 #define FTE3600_AUTH_H
 
@@ -8,9 +11,10 @@
 G_BEGIN_DECLS
 
 #define FTE3600_AUTH_ENROLL_SAMPLES 8u
+#define FTE3600_AUTH_MAX_SAMPLES 24u
 #define FTE3600_AUTH_PROCESSING_VERSION 0x1001u
 #define FTE3600_AUTH_CODEC_VERSION 1u
-#define FTE3600_AUTH_MAX_TEMPLATE_BYTES 60000u
+#define FTE3600_AUTH_MAX_TEMPLATE_BYTES 180000u
 /* Fewest descriptor correspondences against any enrolled sample before a
  * strip touch is considered to show enrolled skin at all. Non-overlapping
  * touches of the same finger produce 1-8; same-band touches 15-50. */
@@ -64,8 +68,15 @@ gboolean fte3600_auth_identity_equal (const Fte3600AuthIdentity *a,
 
 Fte3600AuthEnrollment *fte3600_auth_enrollment_new (const Fte3600AuthIdentity *identity,
                                                     GError                   **error);
+Fte3600AuthEnrollment *fte3600_auth_enrollment_new_with_target (const Fte3600AuthIdentity *identity,
+                                                                guint                      target_samples,
+                                                                GError                   **error);
 void fte3600_auth_enrollment_free (Fte3600AuthEnrollment *enrollment);
 guint fte3600_auth_enrollment_count (const Fte3600AuthEnrollment *enrollment);
+guint fte3600_auth_probe_feature_count (const Fte3600AuthProbe *probe);
+Fte3600AuthTemplate *fte3600_auth_template_append_probe (const Fte3600AuthTemplate *print,
+                                                         const Fte3600AuthProbe    *probe,
+                                                         gboolean                  *appended);
 /* Original session grayscale, no additional normalization. One extraction per
  * call. Rejected frames never advance enrollment; completed receives current
  * accepted count even on rejection. Caller must enforce finger lift/capture

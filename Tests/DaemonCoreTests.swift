@@ -77,6 +77,7 @@ final class ScriptedEnrollHandle: SensorEnrollHandle {
 final class ScriptedSensorBackend: SensorOperating {
     var chipInfo = SensorChipSummary(backendModel: 0x9369, chipId: 0x9369, width: 64, height: 80)
     var scriptedCaptures: [SensorCaptureResult] = []
+    var scriptedRecaptures: [SensorCaptureResult] = []
     var scriptedIdentifies: [SensorIdentifyResult] = []
     var enrollHandle: SensorEnrollHandle?
     var onWaitFingerUp: (() -> Void)?
@@ -97,6 +98,13 @@ final class ScriptedSensorBackend: SensorOperating {
             return .timeout
         }
         return scriptedCaptures.removeFirst()
+    }
+
+    func recaptureInContact(settleMs: UInt32) -> SensorCaptureResult {
+        guard !scriptedRecaptures.isEmpty else {
+            return .timeout
+        }
+        return scriptedRecaptures.removeFirst()
     }
 
     func waitFingerUp(timeoutMs: UInt32) -> Bool {
@@ -443,21 +451,16 @@ struct DaemonCoreTests {
         let (tmp, _, _, _, sensor, engine) = try makeFixture(isLocked: false)
         defer { try? FileManager.default.removeItem(at: tmp) }
 
+        let total = XFingerConstants.enrollStages
         var trace: [String] = []
         let frame = Data(repeating: 0x77, count: 64 * 80)
-        // 1 accepted + 1 retry + 7 remaining accepted = 9 captures total
-        sensor.scriptedCaptures = Array(repeating: .captured(frame), count: 9)
-        sensor.enrollHandle = ScriptedEnrollHandle(steps: [
-            .accepted(completed: 1),
-            .retry(reason: "low_quality", completed: 1),
-            .accepted(completed: 2),
-            .accepted(completed: 3),
-            .accepted(completed: 4),
-            .accepted(completed: 5),
-            .accepted(completed: 6),
-            .accepted(completed: 7),
-            .accepted(completed: 8),
-        ])
+        // 1 accepted + 1 retry + (total - 1) remaining accepted = total + 1 captures
+        sensor.scriptedCaptures = Array(repeating: .captured(frame), count: total + 1)
+        var steps: [SensorEnrollStepResult] = [.accepted(completed: 1), .retry(reason: "low_quality", completed: 1)]
+        for s in 2...total {
+            steps.append(.accepted(completed: s))
+        }
+        sensor.enrollHandle = ScriptedEnrollHandle(steps: steps)
         sensor.onWaitFingerUp = {
             trace.append("finger_up")
         }
@@ -472,10 +475,8 @@ struct DaemonCoreTests {
         }
 
         check(events.last?.kind == "ok", "expected enrollment completion ok event")
-        // Verify that EVERY finger_up before the final 8th sample is IMMEDIATELY followed by a ready-to-touch prompt
-        // (so the UI never stays frozen on a 'lift finger' prompt while waitAndCapture blocks!)
         let upIndices = trace.enumerated().compactMap { $0.element == "finger_up" ? $0.offset : nil }
-        check(upIndices.count == 8, "expected 8 waitFingerUp calls (stages 1..7 + 1 retry, no redundant wait after stage 8), got \(upIndices.count)")
+        check(upIndices.count == total, "expected \(total) waitFingerUp calls (stages 1..\(total - 1) + 1 retry, no redundant wait after final stage), got \(upIndices.count)")
         for idx in upIndices {
             check(idx + 1 < trace.count, "expected prompt event after finger_up at \(idx)")
             let nextEntry = trace[idx + 1]
@@ -488,20 +489,13 @@ struct DaemonCoreTests {
         let (tmp, _, _, _, sensor, engine) = try makeFixture(isLocked: false)
         defer { try? FileManager.default.removeItem(at: tmp) }
 
+        let total = XFingerConstants.enrollStages
         let frame = Data(repeating: 0x66, count: 64 * 80)
-        // Stages 1..3 succeed, then a transient sensor IO error occurs, then stages 4..8 succeed
-        sensor.scriptedCaptures = [
-            .captured(frame),
-            .captured(frame),
-            .captured(frame),
-            .ioError("hardware/IO error"),
-            .captured(frame),
-            .captured(frame),
-            .captured(frame),
-            .captured(frame),
-            .captured(frame),
-        ]
-        sensor.enrollHandle = ScriptedEnrollHandle(steps: (1...8).map { .accepted(completed: $0) })
+        var captures = Array(repeating: SensorCaptureResult.captured(frame), count: 3)
+        captures.append(.ioError("hardware/IO error"))
+        captures.append(contentsOf: Array(repeating: SensorCaptureResult.captured(frame), count: total - 3))
+        sensor.scriptedCaptures = captures
+        sensor.enrollHandle = ScriptedEnrollHandle(steps: (1...total).map { .accepted(completed: $0) })
 
         let peer = PeerInfo(uid: 501, pid: 1234, executablePath: "/Applications/XFinger.app/Contents/MacOS/XFinger", isAuthorizedClient: true)
         let req = XFRequest(op: "enroll_start", label: "左手食指", password: "Correct#Pass9")
@@ -514,6 +508,33 @@ struct DaemonCoreTests {
         check(events.last?.kind == "ok", "transient sensor IO error must self-recover and complete enrollment without aborting, got \(String(describing: events.last))")
         check(sensor.openCount == 2, "expected initial open + 1 recovery reopen, got \(sensor.openCount)")
         check(!events.contains(where: { $0.kind == "error" }), "must not emit terminal error on recoverable transient IO error")
+    }
+
+    static func testUnlockArmInContactBurstMatchesSecondFrameAndPersistsLearnedTemplate() throws {
+        let (tmp, tStore, _, _, sensor, engine) = try makeFixture(isLocked: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let frame = Data(repeating: 0x88, count: 64 * 80)
+        let enrichedData = Data([0xDE, 0xAD, 0xBE, 0xEF, 0x42])
+        var fingerUpCalled = false
+        sensor.onWaitFingerUp = { fingerUpCalled = true }
+        sensor.scriptedCaptures = [.captured(frame)]
+        sensor.scriptedRecaptures = [.captured(frame)]
+        sensor.scriptedIdentifies = [
+            .noMatch,
+            .matched(index: 0, inliers: 15, learnedTemplate: enrichedData),
+        ]
+
+        let peer = PeerInfo(uid: 501, pid: 1234, executablePath: "/Applications/XFinger.app/Contents/MacOS/XFinger", isAuthorizedClient: true)
+        let events = engine.runUnlockArmSession(peer: peer, isCancelled: { false })
+        check(
+            events.contains(where: { $0.kind == "unlock_secret" && $0.password == "Correct#Pass9" }),
+            "in-contact burst frame #2 must unlock immediately without requiring finger lift"
+        )
+        check(engine.missCount(for: 501) == 0, "matching on burst frame #2 must record 0 misses")
+        check(!fingerUpCalled, "must not wait for finger up when burst frame #2 matches")
+        let saved = try tStore.loadTemplates(uid: 501)
+        check(saved.first?.data == enrichedData, "adaptive learned template must be persisted atomically")
     }
 
     static func testUnlockArmWaitsForDelayedConsoleLockTransition() throws {
@@ -581,7 +602,8 @@ struct DaemonCoreTests {
             try testEnrollSessionRecoversTransientIoErrorWithoutLosingProgress()
             try testUnlockArmWaitsForDelayedConsoleLockTransition()
             try testUnlockArmRecoversTransientIoErrorWithoutCountingMiss()
-            print("All 14 DaemonCoreTests passed")
+            try testUnlockArmInContactBurstMatchesSecondFrameAndPersistsLearnedTemplate()
+            print("All 15 DaemonCoreTests passed")
         } catch {
             FileHandle.standardError.write("Unexpected error in DaemonCoreTests: \(error)\n".data(using: .utf8)!)
             exit(1)

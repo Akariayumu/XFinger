@@ -24,7 +24,7 @@ final class StatusWindowController: NSWindowController, NSTableViewDataSource, N
     private let testTouchButton = NSButton(title: "触碰测试", target: nil, action: nil)
     private let cancelOpButton = NSButton(title: "取消当前操作", target: nil, action: nil)
     private let enrollProgress = NSProgressIndicator()
-    private let feedbackLabel = NSTextField(labelWithString: "提示：可录入最多 5 枚手指，每枚采集 8 次按压。")
+    private let feedbackLabel = NSTextField(labelWithString: "提示：每枚采集 \(XFingerConstants.enrollStages) 次（前 6 次按平时解锁姿势轻触，后 6 次微移 1~2 毫米）。")
 
     private let passwordStatusLabel = NSTextField(labelWithString: "解锁密码托管：未查询")
     private let passwordField = NSSecureTextField()
@@ -404,12 +404,16 @@ final class StatusWindowController: NSWindowController, NSTableViewDataSource, N
 
         activeStream = client.startStream(XFRequest(op: "verify_test")) { [weak self] evt in
             guard let self = self else { return }
-            self.cancelOpButton.isHidden = true
             if evt.kind == "matched" {
+                self.cancelOpButton.isHidden = true
                 self.matchedFingerId = evt.fingerId
                 self.tableView.reloadData()
                 self.feedbackLabel.stringValue = "识别成功：\(evt.label ?? "")"
+                NSSound(named: "Glass")?.play()
+            } else if evt.kind == "retry" && evt.code == "low_quality" {
+                self.feedbackLabel.stringValue = evt.message ?? "接触面积不足，请再轻触一次"
             } else {
+                self.cancelOpButton.isHidden = true
                 self.feedbackLabel.stringValue = evt.message ?? "未匹配到已录入指纹"
             }
         }

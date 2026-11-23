@@ -301,9 +301,9 @@ static int cmd_enroll(int argc, char **argv) {
 
     int exit_code = 1;
     if (completed == 8u) {
-        uint8_t *tmpl = (uint8_t *)malloc(60000);
+        uint8_t *tmpl = (uint8_t *)malloc(180000);
         size_t tmpl_len = 0;
-        if (tmpl && xf_core_enroll_finish(enroll, tmpl, 60000, &tmpl_len) == XF_OK) {
+        if (tmpl && xf_core_enroll_finish(enroll, tmpl, 180000, &tmpl_len) == XF_OK) {
             if (write_file_0600(out_path, tmpl, tmpl_len) == 0) {
                 printf("Enrollment complete: %s (%zu bytes)\n", out_path, tmpl_len);
                 exit_code = 0;
@@ -346,7 +346,7 @@ static int cmd_verify(int argc, char **argv) {
     uint8_t *tmpls[16] = {0};
     size_t lens[16] = {0};
     for (size_t i = 0; i < path_count; ++i) {
-        tmpls[i] = read_regular_file(paths[i], 60000, &lens[i]);
+        tmpls[i] = read_regular_file(paths[i], 180000, &lens[i]);
         if (!tmpls[i]) {
             fprintf(stderr, "Error: failed to read template '%s'\n", paths[i]);
             for (size_t j = 0; j < i; ++j) free(tmpls[j]);

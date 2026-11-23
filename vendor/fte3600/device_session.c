@@ -1,4 +1,7 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
+ * Modified 2026-11-23 for XFinger: add 35 ms FW9369 touch-landing settle delay
+ * and fte3600_device_recapture_fw9369() for in-contact burst capture.
+ */
 #include "fte3600_device_session.h"
 #include "fte3600_fw9369_grayscale.h"
 #include "fte3600_fw9369_release.h"
@@ -925,6 +928,9 @@ acquire (struct fte3600_device_session *s)
           error = FTE3600_DEVICE_NO_FRAME;
           goto complete;
         }
+      /* Allow finger pad to finish landing on the 3.2 mm side power button
+       * before capturing grayscale (prevents early grazing-edge frames). */
+      wait_ms (s, 35);
       struct fte3600_fw9369_grayscale_buffers b = {NULL, 0, s->processed, s->image_bytes, s->candidate, s->image_bytes};
       struct fte3600_fw9369_grayscale_diagnostics d;
       s->status.component_error = fte3600_fw9369_grayscale_run (FTE3600_FW9369_GRAYSCALE_CAPTURE,
@@ -979,6 +985,57 @@ complete:
           s->fw_maintenance_pending = 1;
           s->fw_down_armed = 0;
         }
+    }
+  return error;
+}
+enum fte3600_device_error
+fte3600_device_recapture_fw9369 (struct fte3600_device_session *s)
+{
+  if (!s)
+    return FTE3600_DEVICE_INVALID_ARGUMENT;
+  if (s->active || s->status.state == FTE3600_DEVICE_ARMED)
+    return FTE3600_DEVICE_BUSY;
+  if (s->status.state != FTE3600_DEVICE_IDLE)
+    return FTE3600_DEVICE_NOT_READY;
+  if (s->status.model != FTE3600_MODEL_FW9369 || !s->fw_maintenance_pending)
+    return FTE3600_DEVICE_NO_FRAME;
+
+  begin (s);
+  /* Passively inspect 0x1a82 WITHOUT clearing 0x1a84 so any latched UP (0x04)
+   * stays intact for subsequent wait_finger_up / release_step. */
+  uint8_t irq_cmd[12] = {4, 0xfb, 0x9a, 0x82, 0, 1};
+  if (failed (spi (s, irq_cmd, sizeof (irq_cmd))))
+    return finish (s, FTE3600_DEVICE_PLATFORM_ERROR, 1);
+  const uint16_t irq_word = (uint16_t) (((uint16_t) irq_cmd[6] << 8) | irq_cmd[7]);
+  if ((irq_word & 0x0614u) != 0)
+    return finish (s, FTE3600_DEVICE_NO_FRAME, 0);
+
+  struct fte3600_fw9369_startup_state fw_next = s->factory.word.fw;
+  struct fte3600_fw9369_grayscale_buffers b = {NULL, 0, s->processed, s->image_bytes, s->candidate, s->image_bytes};
+  struct fte3600_fw9369_grayscale_diagnostics d;
+  enum fte3600_device_error error = FTE3600_DEVICE_OK;
+  s->status.component_error = fte3600_fw9369_grayscale_run (FTE3600_FW9369_GRAYSCALE_CAPTURE,
+                                                            s->status.width, s->status.height, &fw_next, &b, s->workspace, s->workspace_bytes, &s->fw_io, &d, NULL);
+  if (s->status.component_error || !d.completed || d.transport.exhausted_transactions || d.transport.ready_timeout)
+    error = FTE3600_DEVICE_ACQUISITION_ERROR;
+  if (!error)
+    {
+      struct fte3600_fw9369_release_diagnostics rd;
+      s->status.component_error = fte3600_fw9369_arm_detection_linux (&fw_next,
+                                                                      FTE3600_FW9369_UP, &s->fw_io, &rd);
+      if (s->status.component_error)
+        error = FTE3600_DEVICE_ACQUISITION_ERROR;
+    }
+  error = finish (s, error, error != FTE3600_DEVICE_OK);
+  if (!error)
+    {
+      s->factory.word.fw = fw_next;
+      s->status.calibrated_image_dac = fw_next.image_dac;
+      memcpy (s->image, s->candidate, s->image_bytes);
+      ++s->status.image_sequence;
+      s->status.image_available = 1;
+      s->fw_maintenance_pending = 1;
+      s->fw_down_armed = 0;
     }
   return error;
 }

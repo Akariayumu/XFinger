@@ -36,7 +36,7 @@ public enum SensorCaptureResult: Equatable {
 }
 
 public enum SensorIdentifyResult: Equatable {
-    case matched(index: Int, inliers: UInt32)
+    case matched(index: Int, inliers: UInt32, learnedTemplate: Data? = nil)
     case noMatch
     case lowQuality
     case error(String)
@@ -79,10 +79,22 @@ public protocol SensorOperating: AnyObject {
     func setCancelToken(_ token: SensorCancelToken)
     func openSession() -> Result<SensorChipSummary, SensorBackendError>
     func waitAndCapture(timeoutMs: UInt32) -> SensorCaptureResult
+    func recaptureInContact(settleMs: UInt32) -> SensorCaptureResult
     func waitFingerUp(timeoutMs: UInt32) -> Bool
     func identify(pixels: Data, chip: SensorChipSummary, templates: [Data]) -> SensorIdentifyResult
+    func lastMatchSummary() -> String
     func beginEnrollment(chip: SensorChipSummary) -> SensorEnrollHandle?
     func closeSession()
+}
+
+public extension SensorOperating {
+    func recaptureInContact(settleMs: UInt32) -> SensorCaptureResult {
+        return .timeout
+    }
+
+    func lastMatchSummary() -> String {
+        return ""
+    }
 }
 
 private final class LibFte3600EnrollHandle: SensorEnrollHandle {
@@ -97,7 +109,8 @@ private final class LibFte3600EnrollHandle: SensorEnrollHandle {
             spi_calls: 0
         )
         var out: OpaquePointer?
-        guard xf_core_enroll_begin(&info, &out) == XF_OK.rawValue, let valid = out else {
+        let stages = UInt32(XFingerConstants.enrollStages)
+        guard xf_core_enroll_begin_stages(&info, stages, &out) == XF_OK.rawValue, let valid = out else {
             return nil
         }
         self.ptr = valid
@@ -132,7 +145,7 @@ private final class LibFte3600EnrollHandle: SensorEnrollHandle {
 
     func finish() -> Result<Data, SensorBackendError> {
         guard let p = ptr else { return .failure(.internalError) }
-        var buf = Data(count: 60000)
+        var buf = Data(count: 180000)
         var outLen: Int = 0
         let rc = buf.withUnsafeMutableBytes { rawBuf -> Int32 in
             guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
@@ -153,6 +166,7 @@ public final class LibFte3600SensorBackend: SensorOperating {
     private var session: OpaquePointer?
     private var cachedChip: SensorChipSummary?
     private var activeToken = SensorCancelToken()
+    private var lastStats = xf_identify_stats_t()
 
     public init(firmwareDir: String = XFingerConstants.firmwareDir) {
         self.firmwareDir = firmwareDir
@@ -228,9 +242,43 @@ public final class LibFte3600SensorBackend: SensorOperating {
         }
     }
 
+    public func recaptureInContact(settleMs: UInt32) -> SensorCaptureResult {
+        guard let s = session, let chip = cachedChip else {
+            return .ioError("session not open")
+        }
+        let cap = Int(chip.width) * Int(chip.height)
+        var pixels = Data(count: cap)
+        var outLen: Int = 0
+        let rc = pixels.withUnsafeMutableBytes { rawBuf -> Int32 in
+            guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return XF_ERR_ARGS.rawValue
+            }
+            return xf_core_recapture_in_contact(s, settleMs, base, cap, &outLen)
+        }
+        switch rc {
+        case XF_OK.rawValue:
+            if outLen < pixels.count {
+                pixels.removeSubrange(outLen..<pixels.count)
+            }
+            return .captured(pixels)
+        case XF_ERR_TIMEOUT.rawValue:
+            return .timeout
+        case XF_ERR_SESSION_LOST.rawValue:
+            return .sessionLost
+        case XF_ERR_CANCELLED.rawValue:
+            return .cancelled
+        default:
+            return .ioError(String(cString: xf_core_error_string(rc)))
+        }
+    }
+
     public func waitFingerUp(timeoutMs: UInt32) -> Bool {
         guard let s = session else { return false }
         return xf_core_wait_finger_up(s, timeoutMs) == XF_OK.rawValue
+    }
+
+    public func lastMatchSummary() -> String {
+        return "feat=\(lastStats.probe_features) mut=\(lastStats.best_mutual) inl=\(lastStats.best_inliers)"
     }
 
     public func identify(pixels: Data, chip: SensorChipSummary, templates: [Data]) -> SensorIdentifyResult {
@@ -243,7 +291,9 @@ public final class LibFte3600SensorBackend: SensorOperating {
             spi_calls: 0
         )
         var matchedIdx: Int32 = -1
-        var inliers: UInt32 = 0
+        var stats = xf_identify_stats_t()
+        var learnedBuf = Data(count: 180000)
+        var learnedLen: Int = 0
 
         let nsDatas = templates.map { $0 as NSData }
         var ptrs: [UnsafePointer<UInt8>?] = nsDatas.map { $0.bytes.assumingMemoryBound(to: UInt8.self) }
@@ -253,24 +303,37 @@ public final class LibFte3600SensorBackend: SensorOperating {
             guard let pixBase = rawPix.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
                 return XF_ERR_ARGS.rawValue
             }
-            return ptrs.withUnsafeMutableBufferPointer { ptrBuf in
-                lens.withUnsafeMutableBufferPointer { lenBuf in
-                    xf_core_identify(
-                        &info,
-                        pixBase,
-                        rawPix.count,
-                        ptrBuf.baseAddress,
-                        lenBuf.baseAddress,
-                        templates.count,
-                        &matchedIdx,
-                        &inliers
-                    )
+            return learnedBuf.withUnsafeMutableBytes { rawLearn -> Int32 in
+                let learnBase = rawLearn.baseAddress?.assumingMemoryBound(to: UInt8.self)
+                let learnCap = rawLearn.count
+                return ptrs.withUnsafeMutableBufferPointer { ptrBuf in
+                    lens.withUnsafeMutableBufferPointer { lenBuf in
+                        xf_core_identify_and_learn(
+                            &info,
+                            pixBase,
+                            rawPix.count,
+                            ptrBuf.baseAddress,
+                            lenBuf.baseAddress,
+                            templates.count,
+                            &matchedIdx,
+                            &stats,
+                            learnBase,
+                            learnCap,
+                            &learnedLen
+                        )
+                    }
                 }
             }
         }
+        lastStats = stats
         switch rc {
         case XF_OK.rawValue where matchedIdx >= 0:
-            return .matched(index: Int(matchedIdx), inliers: inliers)
+            var learnedOut: Data?
+            if learnedLen > 0 && learnedLen <= learnedBuf.count {
+                learnedBuf.removeSubrange(learnedLen..<learnedBuf.count)
+                learnedOut = learnedBuf
+            }
+            return .matched(index: Int(matchedIdx), inliers: stats.best_inliers, learnedTemplate: learnedOut)
         case XF_ERR_NO_MATCH.rawValue:
             return .noMatch
         case XF_ERR_LOW_QUALITY.rawValue:
@@ -481,6 +544,42 @@ public final class DaemonEngine {
         }
     }
 
+    private func matchTouchBurst(
+        initialPixels: Data,
+        chip: SensorChipSummary,
+        templates: [Data],
+        isCancelled: () -> Bool
+    ) -> (result: SensorIdentifyResult, framesTried: Int) {
+        let first = sensor.identify(pixels: initialPixels, chip: chip, templates: templates)
+        switch first {
+        case .matched, .error:
+            return (first, 1)
+        case .noMatch, .lowQuality:
+            break
+        }
+
+        var sawValidQuality = (first == .noMatch)
+        var framesTried = 1
+        for _ in 2...3 {
+            if isCancelled() { break }
+            guard case .captured(var extraPixels) = sensor.recaptureInContact(settleMs: 35) else {
+                break
+            }
+            defer { extraPixels.resetBytes(in: 0..<extraPixels.count) }
+            framesTried += 1
+            let nextRes = sensor.identify(pixels: extraPixels, chip: chip, templates: templates)
+            switch nextRes {
+            case .matched, .error:
+                return (nextRes, framesTried)
+            case .noMatch:
+                sawValidQuality = true
+            case .lowQuality:
+                break
+            }
+        }
+        return (sawValidQuality ? .noMatch : .lowQuality, framesTried)
+    }
+
     public func runUnlockArmSession(
         peer: PeerInfo,
         isCancelled: () -> Bool,
@@ -595,10 +694,16 @@ public final class DaemonEngine {
                 defer {
                     pixels.resetBytes(in: 0..<pixels.count)
                 }
-                let idResult = sensor.identify(pixels: pixels, chip: chip, templates: tmplDatas)
+                let (idResult, burstFrames) = matchTouchBurst(
+                    initialPixels: pixels,
+                    chip: chip,
+                    templates: tmplDatas,
+                    isCancelled: isCancelled
+                )
+                let statsStr = sensor.lastMatchSummary()
                 switch idResult {
                 case .lowQuality:
-                    logUnlock("low_quality touch")
+                    logUnlock("low_quality touch (frames=\(burstFrames) \(statsStr))")
                     if !emit(XFEvent(kind: "retry", code: "low_quality", message: "Touch lightly on the center of the power button")) {
                         return emitted
                     }
@@ -606,7 +711,7 @@ public final class DaemonEngine {
 
                 case .noMatch:
                     let misses = recordMiss(for: ctx.uid)
-                    logUnlock("no_match (\(misses)/\(XFingerConstants.maxMissesPerLock))")
+                    logUnlock("no_match (\(misses)/\(XFingerConstants.maxMissesPerLock), frames=\(burstFrames) \(statsStr))")
                     if misses >= XFingerConstants.maxMissesPerLock {
                         _ = emit(XFEvent(kind: "error", backedOff: true, code: "backed_off", message: "5 unrecognized attempts; password required"))
                         return emitted
@@ -621,7 +726,7 @@ public final class DaemonEngine {
                     _ = emit(XFEvent(kind: "error", code: "match_error", message: errStr))
                     return emitted
 
-                case .matched(let idx, let inliers):
+                case .matched(let idx, let inliers, let learnedTemplate):
                     // Re-verify ALL 4 gates right before releasing password!
                     let finalConsole = peerValidator.currentConsoleState()
                     guard finalConsole.consoleUid == ctx.uid,
@@ -637,6 +742,10 @@ public final class DaemonEngine {
                     }
 
                     let rec = loaded[idx].record
+                    if let enriched = learnedTemplate {
+                        _ = try? templateStore.saveFinger(uid: ctx.uid, fingerId: rec.id, label: rec.label, templateData: enriched)
+                        logUnlock("adaptive gallery enriched finger=\(rec.id) (\(enriched.count) bytes)")
+                    }
                     switch secretStore.loadValidatedUnlockPassword(username: username) {
                     case .failure(.notConfigured):
                         logUnlock("matched finger=\(rec.id) inliers=\(inliers), but password_not_set")
@@ -648,7 +757,7 @@ public final class DaemonEngine {
                         logUnlock("matched finger=\(rec.id) inliers=\(inliers), but keychain_error (\(err))")
                         _ = emit(XFEvent(kind: "error", code: "keychain_error", message: "Failed to read System keychain"))
                     case .success(let verifiedPassword):
-                        logUnlock("matched finger=\(rec.id) inliers=\(inliers) -> releasing unlock_secret")
+                        logUnlock("matched finger=\(rec.id) frame=\(burstFrames) \(statsStr) -> releasing unlock_secret")
                         noteScreenUnlocked(uid: ctx.uid)
                         _ = emit(XFEvent(
                             kind: "unlock_secret",
@@ -709,13 +818,14 @@ public final class DaemonEngine {
         }
 
         let total = XFingerConstants.enrollStages
+        let centerCount = total / 2
         var completed = 0
         var consecutiveIoRecoveries = 0
         _ = onEvent(XFEvent(
             kind: "enroll_progress",
             stage: 0,
             totalStages: total,
-            message: "请轻触电源键指纹传感器（第 1/\(total) 次）"
+            message: "请按平时解锁的握持姿势，自然轻触电源键（第 1/\(total) 次）"
         ))
 
         while completed < total && !isCancelled() {
@@ -790,11 +900,19 @@ public final class DaemonEngine {
                         let upMs = Double(DispatchTime.now().uptimeNanoseconds - tUp0) / 1_000_000.0
                         logEnroll("accepted stage \(completed)/\(total) (wait+cap=\(String(format: "%.1f", capMs)) ms, lift=\(String(format: "%.1f", upMs)) ms, ok=\(lifted))")
                         if isCancelled() { return }
+                        let stagePrompt: String
+                        if completed < centerCount {
+                            stagePrompt = "请保持平时解锁握持姿势，原位附近再次轻触电源键（第 \(completed + 1)/\(total) 次）"
+                        } else if completed == centerCount {
+                            stagePrompt = "中心区域已就绪！接下来请将手指微移 1~2 毫米，轻触电源键（第 \(completed + 1)/\(total) 次）"
+                        } else {
+                            stagePrompt = "请换一个相邻边缘角度（微移 1~2 毫米），轻触电源键（第 \(completed + 1)/\(total) 次）"
+                        }
                         if !onEvent(XFEvent(
                             kind: "enroll_progress",
                             stage: completed,
                             totalStages: total,
-                            message: "请稍微移动手指位置，再次轻触电源键（第 \(completed + 1)/\(total) 次）"
+                            message: stagePrompt
                         )) {
                             return
                         }
@@ -879,12 +997,24 @@ public final class DaemonEngine {
                 return
             case .captured(var pixels):
                 defer { pixels.resetBytes(in: 0..<pixels.count) }
-                switch sensor.identify(pixels: pixels, chip: chip, templates: datas) {
-                case .matched(let idx, _):
+                let (verifyRes, burstFrames) = matchTouchBurst(
+                    initialPixels: pixels,
+                    chip: chip,
+                    templates: datas,
+                    isCancelled: isCancelled
+                )
+                let statsStr = sensor.lastMatchSummary()
+                switch verifyRes {
+                case .matched(let idx, _, let learnedTemplate):
                     let rec = loaded[idx].record
+                    if let enriched = learnedTemplate {
+                        _ = try? templateStore.saveFinger(uid: ctx.uid, fingerId: rec.id, label: rec.label, templateData: enriched)
+                    }
+                    logUnlock("verify_test matched finger=\(rec.id) frame=\(burstFrames) \(statsStr)")
                     _ = onEvent(XFEvent(kind: "matched", fingerId: rec.id, label: rec.label, message: "识别成功：\(rec.label)"))
                     return
                 case .noMatch:
+                    logUnlock("verify_test no_match frames=\(burstFrames) \(statsStr)")
                     _ = onEvent(XFEvent(kind: "retry", code: "no_match", message: "未匹配到已录入的指纹"))
                     return
                 case .lowQuality:

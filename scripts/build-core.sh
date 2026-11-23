@@ -67,7 +67,8 @@ NEED_BUILD=0
 if [[ ! -f "$LIB_OUT" || "${1:-}" == "--force" ]]; then
     NEED_BUILD=1
 else
-    for src in "${CORE_SRCS[@]}" "$VDIR/xf_core.h" "$VDIR/glib_shim.h" "$VDIR/FocalTechSPIProtocol.h"; do
+    for src in "${CORE_SRCS[@]}" "$VDIR/xf_core.h" "$VDIR/glib_shim.h" "$VDIR/FocalTechSPIProtocol.h" \
+               "$VDIR/include/fte3600_auth.h" "$VDIR/include/fte3600_device_session.h"; do
         if [[ "$src" -nt "$LIB_OUT" ]]; then
             NEED_BUILD=1
             break

@@ -859,7 +859,7 @@ int xf_core_wait_finger_up(xf_session_t *s, uint32_t timeout_ms) {
     return XF_OK;
 }
 
-int xf_core_enroll_begin(const xf_sensor_info_t *info, xf_enroll_t **out) {
+int xf_core_enroll_begin_stages(const xf_sensor_info_t *info, uint32_t target_stages, xf_enroll_t **out) {
     if (out) *out = NULL;
     if (!info || !out) return XF_ERR_ARGS;
 
@@ -873,7 +873,7 @@ int xf_core_enroll_begin(const xf_sensor_info_t *info, xf_enroll_t **out) {
         .processing_version = FTE3600_AUTH_PROCESSING_VERSION,
     };
     GError *err = NULL;
-    e->inner = fte3600_auth_enrollment_new(&e->identity, &err);
+    e->inner = fte3600_auth_enrollment_new_with_target(&e->identity, (guint)target_stages, &err);
     if (!e->inner) {
         g_clear_error(&err);
         free(e);
@@ -881,6 +881,10 @@ int xf_core_enroll_begin(const xf_sensor_info_t *info, xf_enroll_t **out) {
     }
     *out = e;
     return XF_OK;
+}
+
+int xf_core_enroll_begin(const xf_sensor_info_t *info, xf_enroll_t **out) {
+    return xf_core_enroll_begin_stages(info, FTE3600_AUTH_ENROLL_SAMPLES, out);
 }
 
 static int map_auth_error(const GError *err) {
@@ -1021,6 +1025,161 @@ int xf_core_identify(const xf_sensor_info_t *info,
                 *out_index = orig_indices[best];
                 if (out_inliers) *out_inliers = (uint32_t)match_res.inliers;
                 rc = XF_OK;
+            } else {
+                rc = XF_ERR_NO_MATCH;
+            }
+        } else {
+            rc = map_auth_error(err);
+            g_clear_error(&err);
+        }
+    }
+
+    for (size_t i = 0; i < valid_count; ++i) {
+        fte3600_auth_template_free(decoded[i]);
+    }
+    free(orig_indices);
+    free(decoded);
+    fte3600_auth_probe_free(probe);
+    return rc;
+}
+
+int xf_core_recapture_in_contact(xf_session_t *s,
+                                 uint32_t settle_ms,
+                                 uint8_t *out_pixels,
+                                 size_t capacity,
+                                 size_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!s || !s->dev || !out_pixels || !out_len) {
+        return XF_ERR_ARGS;
+    }
+    if (s->transport.is_cancelled && s->transport.is_cancelled(s->transport_ctx)) {
+        return XF_ERR_CANCELLED;
+    }
+    if (settle_ms > 0) {
+        s->dev_cfg.io.wait_ms(s->dev_cfg.io.context, settle_ms);
+    }
+    if (s->transport.is_cancelled && s->transport.is_cancelled(s->transport_ctx)) {
+        return XF_ERR_CANCELLED;
+    }
+
+    enum fte3600_device_error e = fte3600_device_recapture_fw9369(s->dev);
+    if (e == FTE3600_DEVICE_NO_FRAME) {
+        return XF_ERR_TIMEOUT;
+    }
+    if (e != FTE3600_DEVICE_OK) {
+        s->needs_reopen = 1;
+        return (s->latched_err < 0) ? s->latched_err : XF_ERR_IO;
+    }
+
+    struct fte3600_device_status st;
+    if (fte3600_device_get_status(s->dev, &st) != FTE3600_DEVICE_OK) {
+        return XF_ERR_INTERNAL;
+    }
+    const size_t img_bytes = (size_t)st.width * st.height;
+    if (capacity < img_bytes ||
+        fte3600_device_copy_image(s->dev, st.image_sequence, out_pixels, capacity) != FTE3600_DEVICE_OK) {
+        return XF_ERR_IO;
+    }
+    *out_len = img_bytes;
+    return XF_OK;
+}
+
+int xf_core_identify_and_learn(const xf_sensor_info_t *info,
+                               const uint8_t *pixels,
+                               size_t len,
+                               const uint8_t *const *templates,
+                               const size_t *tmpl_lens,
+                               size_t tmpl_count,
+                               int *out_index,
+                               xf_identify_stats_t *out_stats,
+                               uint8_t *out_learned_tmpl,
+                               size_t learned_capacity,
+                               size_t *out_learned_len) {
+    if (out_index) *out_index = -1;
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (out_learned_len) *out_learned_len = 0;
+    if (!info || !pixels || !templates || !tmpl_lens || tmpl_count == 0 || !out_index) {
+        return XF_ERR_ARGS;
+    }
+
+    const Fte3600AuthIdentity identity = {
+        .backend_model      = info->backend_model,
+        .chip_id            = info->chip_id,
+        .width              = info->width,
+        .height             = info->height,
+        .processing_version = FTE3600_AUTH_PROCESSING_VERSION,
+    };
+
+    GError *err = NULL;
+    Fte3600AuthProbe *probe = fte3600_auth_probe_new(&identity, pixels, len, identity.width, &err);
+    if (!probe) {
+        int rc = map_auth_error(err);
+        g_clear_error(&err);
+        return rc;
+    }
+    if (out_stats) {
+        out_stats->probe_features = (uint32_t)fte3600_auth_probe_feature_count(probe);
+    }
+
+    Fte3600AuthTemplate **decoded = (Fte3600AuthTemplate **)calloc(tmpl_count, sizeof(*decoded));
+    if (!decoded) {
+        fte3600_auth_probe_free(probe);
+        return XF_ERR_INTERNAL;
+    }
+
+    size_t valid_count = 0;
+    int *orig_indices = (int *)calloc(tmpl_count, sizeof(int));
+    if (!orig_indices) {
+        free(decoded);
+        fte3600_auth_probe_free(probe);
+        return XF_ERR_INTERNAL;
+    }
+
+    for (size_t i = 0; i < tmpl_count; ++i) {
+        if (!templates[i] || tmpl_lens[i] == 0) continue;
+        GBytes *bytes = g_bytes_new(templates[i], tmpl_lens[i]);
+        GError *dec_err = NULL;
+        Fte3600AuthTemplate *t = fte3600_auth_template_decode(bytes, &dec_err);
+        g_bytes_unref(bytes);
+        g_clear_error(&dec_err);
+        if (t) {
+            orig_indices[valid_count] = (int)i;
+            decoded[valid_count++] = t;
+        }
+    }
+
+    int rc = XF_ERR_NO_MATCH;
+    if (valid_count > 0) {
+        GPtrArray gallery = {(gpointer *)decoded, (guint)valid_count};
+        gint best = -1;
+        Fte3600AuthMatch match_res;
+        memset(&match_res, 0, sizeof(match_res));
+        if (fte3600_auth_identify(probe, &gallery, &best, &match_res, &err)) {
+            if (out_stats) {
+                out_stats->best_mutual = (uint32_t)match_res.mutual_matches;
+                out_stats->best_inliers = (uint32_t)match_res.inliers;
+            }
+            if (best >= 0 && (size_t)best < valid_count && match_res.matched) {
+                *out_index = orig_indices[best];
+                rc = XF_OK;
+                if (out_learned_tmpl && out_learned_len && learned_capacity > 0) {
+                    gboolean appended = FALSE;
+                    Fte3600AuthTemplate *enriched =
+                        fte3600_auth_template_append_probe(decoded[best], probe, &appended);
+                    if (enriched && appended) {
+                        GBytes *wire = fte3600_auth_template_encode(enriched);
+                        if (wire) {
+                            gsize wire_len = 0;
+                            const uint8_t *wire_data = (const uint8_t *)g_bytes_get_data(wire, &wire_len);
+                            if (wire_data && wire_len > 0 && wire_len <= learned_capacity) {
+                                memcpy(out_learned_tmpl, wire_data, wire_len);
+                                *out_learned_len = wire_len;
+                            }
+                            g_bytes_unref(wire);
+                        }
+                        fte3600_auth_template_free(enriched);
+                    }
+                }
             } else {
                 rc = XF_ERR_NO_MATCH;
             }

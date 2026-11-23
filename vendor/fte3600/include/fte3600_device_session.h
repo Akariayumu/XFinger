@@ -1,4 +1,7 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
+ * Modified 2026-11-23 for XFinger: add FW9369 touch-landing settle delay and
+ * fte3600_device_recapture_fw9369() for in-contact burst capture.
+ */
 #ifndef FTE3600_DEVICE_SESSION_H
 #define FTE3600_DEVICE_SESSION_H
 #include "fte3600_factory_integration.h"
@@ -142,6 +145,7 @@ enum fte3600_device_error fte3600_device_release_step (struct fte3600_device_ses
  * Caller bounds attempts per action. Failure requires explicit cold restart. */
 enum fte3600_device_error fte3600_device_recover_fw9369 (struct fte3600_device_session *,
                                                          int waiting_release);
+enum fte3600_device_error fte3600_device_recapture_fw9369 (struct fte3600_device_session *);
 enum fte3600_device_error fte3600_device_copy_image (const struct fte3600_device_session *,
                                                      uint64_t sequence,
                                                      uint8_t *pixels,

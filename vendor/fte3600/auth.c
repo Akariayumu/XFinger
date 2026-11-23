@@ -14,6 +14,7 @@
 #undef FTE3600_SENSOR_UNKNOWN
 
 #include <float.h>
+#include <math.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -31,13 +32,15 @@ struct _Fte3600AuthTemplate
 {
   gatomicrefcount        references;
   Fte3600AuthIdentity    identity;
-  Fte3600BriskFeatureSet samples[FTE3600_AUTH_ENROLL_SAMPLES];
+  guint                  sample_count;
+  Fte3600BriskFeatureSet samples[FTE3600_AUTH_MAX_SAMPLES];
 };
 struct _Fte3600AuthEnrollment
 {
   Fte3600AuthTemplate print;
+  guint               target_samples;
   guint               count;
-  guint8              digests[FTE3600_AUTH_ENROLL_SAMPLES][DIGEST_SIZE];
+  guint8              digests[FTE3600_AUTH_MAX_SAMPLES][DIGEST_SIZE];
 };
 struct _Fte3600AuthProbe
 {
@@ -224,8 +227,15 @@ fte3600_auth_enrollment_free (Fte3600AuthEnrollment *enrollment)
 }
 
 Fte3600AuthEnrollment *
-fte3600_auth_enrollment_new (const Fte3600AuthIdentity *identity, GError **error)
+fte3600_auth_enrollment_new_with_target (const Fte3600AuthIdentity *identity,
+                                         guint                      target_samples,
+                                         GError                   **error)
 {
+  if (target_samples < FTE3600_AUTH_ENROLL_SAMPLES || target_samples > FTE3600_AUTH_MAX_SAMPLES)
+    {
+      fail (error, FTE3600_AUTH_INVALID_ARGUMENT, "Invalid target enrollment sample count");
+      return NULL;
+    }
   if (!profile_for (identity))
     {
       fail (error, FTE3600_AUTH_UNSUPPORTED, "Unsupported exact capture profile");
@@ -233,7 +243,20 @@ fte3600_auth_enrollment_new (const Fte3600AuthIdentity *identity, GError **error
     }
   Fte3600AuthEnrollment *enrollment = g_new0 (Fte3600AuthEnrollment, 1);
   enrollment->print.identity = *identity;
+  enrollment->target_samples = target_samples;
   return enrollment;
+}
+
+Fte3600AuthEnrollment *
+fte3600_auth_enrollment_new (const Fte3600AuthIdentity *identity, GError **error)
+{
+  return fte3600_auth_enrollment_new_with_target (identity, FTE3600_AUTH_ENROLL_SAMPLES, error);
+}
+
+guint
+fte3600_auth_probe_feature_count (const Fte3600AuthProbe *probe)
+{
+  return probe ? probe->features.n_features : 0;
 }
 
 guint
@@ -375,7 +398,7 @@ fte3600_auth_enrollment_add_full (Fte3600AuthEnrollment *enrollment, const guint
 {
   if (completed)
     *completed = enrollment ? enrollment->count : 0;
-  if (!enrollment || enrollment->count >= FTE3600_AUTH_ENROLL_SAMPLES)
+  if (!enrollment || enrollment->count >= enrollment->target_samples)
     return fail (error, FTE3600_AUTH_INVALID_ARGUMENT, "Missing enrollment or enrollment already complete");
   Fte3600BriskFeatureSet sample;
   if (!extract (&enrollment->print.identity, pixels, length, stride, &sample, cancel, cancel_data, error))
@@ -406,6 +429,7 @@ fte3600_auth_enrollment_add_full (Fte3600AuthEnrollment *enrollment, const guint
   enrollment->print.samples[enrollment->count] = sample;
   memcpy (enrollment->digests[enrollment->count], digest, DIGEST_SIZE);
   enrollment->count++;
+  enrollment->print.sample_count = enrollment->count;
   if (completed)
     *completed = enrollment->count;
   return TRUE;
@@ -414,13 +438,14 @@ fte3600_auth_enrollment_add_full (Fte3600AuthEnrollment *enrollment, const guint
 Fte3600AuthTemplate *
 fte3600_auth_enrollment_finish (const Fte3600AuthEnrollment *enrollment, GError **error)
 {
-  if (!enrollment || enrollment->count != FTE3600_AUTH_ENROLL_SAMPLES)
+  if (!enrollment || enrollment->count != enrollment->target_samples)
     {
-      fail (error, FTE3600_AUTH_INCOMPLETE, "Enrollment requires eight accepted distinct captures");
+      fail (error, FTE3600_AUTH_INCOMPLETE, "Enrollment requires all target distinct captures");
       return NULL;
     }
   Fte3600AuthTemplate *print = g_new (Fte3600AuthTemplate, 1);
   *print = enrollment->print;
+  print->sample_count = enrollment->count;
   g_atomic_ref_count_init (&print->references);
   return print;
 }
@@ -429,6 +454,60 @@ const Fte3600AuthIdentity *
 fte3600_auth_template_identity (const Fte3600AuthTemplate *print)
 {
   return print ? &print->identity : NULL;
+}
+
+Fte3600AuthTemplate *
+fte3600_auth_template_append_probe (const Fte3600AuthTemplate *print,
+                                    const Fte3600AuthProbe    *probe,
+                                    gboolean                  *appended)
+{
+  if (appended)
+    *appended = FALSE;
+  if (!print || !probe || print->sample_count >= FTE3600_AUTH_MAX_SAMPLES ||
+      !fte3600_auth_identity_equal (&probe->identity, &print->identity))
+    return NULL;
+  const Fte3600MatchProfile *profile = profile_for (&print->identity);
+  if (!profile || probe->features.n_features < 48)
+    return NULL;
+
+  gboolean any_accepted = FALSE;
+  guint max_inliers = 0;
+  gdouble min_shift_sq = DBL_MAX;
+  const gdouble cx = (profile->width - 1u) * 0.5;
+  const gdouble cy = (profile->height - 1u) * 0.5;
+  for (guint i = 0; i < print->sample_count; i++)
+    {
+      if (same_features (&probe->features, &print->samples[i]))
+        return NULL;
+      Fte3600BriskMatchResult evidence = {0};
+      const Fte3600BriskStatus st =
+        fpi_fte3600_brisk_match_for_profile (profile, &probe->features, &print->samples[i], &evidence);
+      if (st == FPI_BRISK_OK && evidence.authentication_accepted)
+        {
+          any_accepted = TRUE;
+          if (evidence.inliers > max_inliers)
+            max_inliers = evidence.inliers;
+          const gdouble rx = cos (evidence.angle) * cx - sin (evidence.angle) * cy + evidence.translate_x;
+          const gdouble ry = sin (evidence.angle) * cx + cos (evidence.angle) * cy + evidence.translate_y;
+          const gdouble dx = rx - cx;
+          const gdouble dy = ry - cy;
+          const gdouble shift_sq = dx * dx + dy * dy;
+          if (shift_sq < min_shift_sq)
+            min_shift_sq = shift_sq;
+        }
+    }
+  /* Only append verified touches (>= 6 inliers) shifted >= 10 px (0.5 mm)
+   * from every existing sample so slots expand real spatial coverage. */
+  if (!any_accepted || max_inliers < 6 || min_shift_sq < 100.0)
+    return NULL;
+
+  Fte3600AuthTemplate *updated = g_new (Fte3600AuthTemplate, 1);
+  *updated = *print;
+  updated->samples[updated->sample_count++] = probe->features;
+  g_atomic_ref_count_init (&updated->references);
+  if (appended)
+    *appended = TRUE;
+  return updated;
 }
 
 static gboolean
@@ -456,7 +535,7 @@ fte3600_auth_match_full (const Fte3600AuthProbe *probe, const Fte3600AuthTemplat
   const Fte3600MatchProfile *profile = profile_for (&probe->identity);
   Fte3600AuthMatch best = {0};
   guint mutual = 0;
-  for (guint i = 0; i < FTE3600_AUTH_ENROLL_SAMPLES; i++)
+  for (guint i = 0; i < print->sample_count; i++)
     {
       if (cancelled (cancel, cancel_data, error))
         return FALSE;
@@ -640,7 +719,7 @@ encode_samples (const Fte3600AuthIdentity *identity, const Fte3600BriskFeatureSe
 GBytes *
 fte3600_auth_template_encode (const Fte3600AuthTemplate *print)
 {
-  return print ? encode_samples (&print->identity, print->samples, FTE3600_AUTH_ENROLL_SAMPLES, magic) : NULL;
+  return print ? encode_samples (&print->identity, print->samples, print->sample_count, magic) : NULL;
 }
 
 GBytes *
@@ -659,13 +738,14 @@ fte3600_auth_template_decode_full (GBytes *bytes, Fte3600AuthCancelFunc cancel,
   const guint8 *data = bytes ? g_bytes_get_data (bytes, &size) : NULL;
   if (!data || size < HEADER_SIZE + DIGEST_SIZE || size > FTE3600_AUTH_MAX_TEMPLATE_BYTES)
     goto invalid;
+  const guint16 sample_count = get16 (data + 32);
   if (memcmp (data, magic, sizeof (magic)) || get16 (data + 8) != FTE3600_AUTH_CODEC_VERSION ||
       get16 (data + 10) != HEADER_SIZE || get32 (data + 12) != size ||
       get16 (data + 16) != FPI_BRISK_EXTRACTOR_SCHEMA_VERSION ||
       get16 (data + 18) != FTE3600_AUTH_PROCESSING_VERSION ||
       get16 (data + 20) != FTE3600_BRISK_FAMILY_AUTHENTICATION_POLICY_VERSION ||
       get16 (data + 22) != PROFILE_VERSION ||
-      get16 (data + 32) != FTE3600_AUTH_ENROLL_SAMPLES ||
+      sample_count < FTE3600_AUTH_ENROLL_SAMPLES || sample_count > FTE3600_AUTH_MAX_SAMPLES ||
       get16 (data + 34) != FPI_BRISK_DESCRIPTOR_BYTES || get16 (data + 36) != FEATURE_SIZE || get16 (data + 38))
     goto invalid;
   Fte3600AuthIdentity identity = { get16 (data + 24), get16 (data + 26),
@@ -683,8 +763,9 @@ fte3600_auth_template_decode_full (GBytes *bytes, Fte3600AuthCancelFunc cancel,
   Fte3600AuthTemplate *print = g_new0 (Fte3600AuthTemplate, 1);
   g_atomic_ref_count_init (&print->references);
   print->identity = identity;
+  print->sample_count = sample_count;
   gsize at = HEADER_SIZE;
-  for (guint i = 0; i < FTE3600_AUTH_ENROLL_SAMPLES; i++)
+  for (guint i = 0; i < sample_count; i++)
     {
       Fte3600BriskFeatureSet *sample = &print->samples[i];
       if (cancelled (cancel, cancel_data, error))
@@ -717,7 +798,7 @@ fte3600_auth_template_decode_full (GBytes *bytes, Fte3600AuthCancelFunc cancel,
   if (at != end)
     goto invalid_print;
   /* Parse every record before the more expensive strict policy checks. */
-  for (guint i = 0; i < FTE3600_AUTH_ENROLL_SAMPLES; i++)
+  for (guint i = 0; i < sample_count; i++)
     {
       if (cancelled (cancel, cancel_data, error))
         goto cancelled_print;

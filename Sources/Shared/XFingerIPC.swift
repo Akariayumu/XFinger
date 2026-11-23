@@ -12,7 +12,7 @@ public enum XFingerConstants {
     public static let maxFingersPerUser = 5
     public static let maxMissesPerLock = 5
     public static let maxTypeAttemptsPerLock = 2
-    public static let enrollStages = 8
+    public static let enrollStages = 12
 }
 
 public struct XFFingerRecord: Codable, Equatable {
