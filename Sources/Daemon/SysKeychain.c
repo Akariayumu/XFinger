@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 #define __STDC_WANT_LIB_EXT1__ 1
 #include "SysKeychain.h"
 

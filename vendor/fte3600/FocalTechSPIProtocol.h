@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-3-Clause */
+/* SPDX-License-Identifier: LicenseRef-MITNC-1.0 */
 #ifndef FOCALTECH_SPI_PROTOCOL_H
 #define FOCALTECH_SPI_PROTOCOL_H
 

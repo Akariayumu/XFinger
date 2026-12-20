@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 #ifndef XF_SYS_KEYCHAIN_H
 #define XF_SYS_KEYCHAIN_H
 

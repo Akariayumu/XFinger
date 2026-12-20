@@ -25,11 +25,11 @@
 
 ## 架构组件
 
-1. **`FocalTechSPI.kext`**（位于 [`xstation-v2-hackintosh/src/FocalTechSPI/`](https://github.com/Akariayumu/xstation-v2-hackintosh)，`BSD-3-Clause`）：驱动 `00:1e.3`（`8086:a0ab`）Intel LPSS GSPI #1（`120 MHz` M/N 分频 + GSPIv2 `CS_0_POL` 片选保持）与 `FPNT._CRS` Reset / 独立 Pad 级 `GPP_E3` 边沿中断，内建 `D3hot` S0ix 电源管理与仅限 `root` 的独占共享内存 `IOUserClient`。
+1. **`FocalTechSPI.kext`**（位于 [`xstation-v2-hackintosh/src/FocalTechSPI/`](https://github.com/Akariayumu/xstation-v2-hackintosh)，`LicenseRef-MITNC-1.0`）：驱动 `00:1e.3`（`8086:a0ab`）Intel LPSS GSPI #1（`120 MHz` M/N 分频 + GSPIv2 `CS_0_POL` 片选保持）与 `FPNT._CRS` Reset / 独立 Pad 级 `GPP_E3` 边沿中断，内建 `D3hot` S0ix 电源管理与仅限 `root` 的独占共享内存 `IOUserClient`。
 2. **`libfte3600core.dylib`**（`vendor/fte3600/`，`LGPL-2.1-or-later`）：独立动态库封装 `SamSeven777/libfprint-fte3600` 纯 C 传感器协议栈与 `sam7-brisk` 匹配核心。
-3. **`xfingerd`**（`Sources/Daemon/`，`BSD-3-Clause`）：按需唤醒传感器的 `root` LaunchDaemon，管理 `/var/db/xfinger`（`0700`）指纹模板与 `System.keychain` 密码托管。
-4. **`XFinger.app`**（`Sources/App/`，`BSD-3-Clause`）：菜单栏与设置窗口 LaunchAgent，支持指纹录入/重命名/删除、连续触碰测试、登录密码校验托管及亮屏/关屏/S0ix 唤醒自动解锁。
-5. **`xfingerctl`**（`Sources/CLI/`，`BSD-3-Clause`）：命令行硬件探针（`hwinfo` / `probe` / `capture` / `enroll` / `verify`）。
+3. **`xfingerd`**（`Sources/Daemon/`，`LicenseRef-MITNC-1.0`）：按需唤醒传感器的 `root` LaunchDaemon，管理 `/var/db/xfinger`（`0700`）指纹模板与 `System.keychain` 密码托管。
+4. **`XFinger.app`**（`Sources/App/`，`LicenseRef-MITNC-1.0`）：菜单栏与设置窗口 LaunchAgent，支持指纹录入/重命名/删除、连续触碰测试、登录密码校验托管及亮屏/关屏/S0ix 唤醒自动解锁。
+5. **`xfingerctl`**（`Sources/CLI/`，`LicenseRef-MITNC-1.0`）：命令行硬件探针（`hwinfo` / `probe` / `capture` / `enroll` / `verify`）。
 
 ## 编译、测试与安装（在 Mac 上）
 
@@ -54,4 +54,4 @@ bash scripts/uninstall.sh --purge  # 同时清除 /var/db/xfinger 模板目录
 
 ## 许可证
 
-本仓库上层守护进程、应用、CLI 与构建脚本采用 [BSD 3-Clause](LICENSE) 许可证；`vendor/fte3600/`（独立编译为动态库 `libfte3600core.dylib`）派生自 [`SamSeven777/libfprint-fte3600`](https://github.com/SamSeven777/libfprint-fte3600)，采用 `LGPL-2.1-or-later` 许可证（详见 `vendor/fte3600/COPYING` 与 `vendor/fte3600/UPSTREAM.json`）。
+本仓库上层守护进程、应用、CLI 与构建脚本采用 [MITNC-1.0](LICENSE)（MIT + NO CLAUDE，`LicenseRef-MITNC-1.0`）许可证；`vendor/fte3600/`（独立编译为动态库 `libfte3600core.dylib`）派生自 [`SamSeven777/libfprint-fte3600`](https://github.com/SamSeven777/libfprint-fte3600)，采用 `LGPL-2.1-or-later` 许可证（详见 `vendor/fte3600/COPYING` 与 `vendor/fte3600/UPSTREAM.json`）。

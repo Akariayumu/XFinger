@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-3-Clause */
+/* SPDX-License-Identifier: LicenseRef-MITNC-1.0 */
 #include "xf_core.h"
 
 #include <assert.h>
